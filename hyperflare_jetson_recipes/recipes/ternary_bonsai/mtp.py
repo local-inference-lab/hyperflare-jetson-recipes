@@ -317,7 +317,10 @@ class PreparedSpeculativePrefill:
         save_hidden(sample_hidden, self.pool.last_hidden, metadata.state_rows, metadata.lengths > 0)
         if self.rotary_offset is not None and metadata.rotary_positions is not None:
             sample_rope = metadata.rotary_positions[metadata.sample_indices]
-            scatter_rows(sample_rope, metadata.state_rows, self.pool.last_rope_pos, metadata.lengths > 0)
+            scatter_rows(
+                sample_rope, metadata.state_rows, self.pool.last_rope_pos, metadata.lengths > 0,
+                memory_capacity=self.pool.memory_capacity,
+            )
         self.generation.batch.finish(metadata)
         self.generation.sampling.run(logits)
 
@@ -667,7 +670,10 @@ class PreparedSpeculativeRound:
         if self.rotary_offset is not None and t_rope is not None:
             t_rope_bw = t_rope[sample_indices].view(b, w, 3)
             selected_rope = t_rope_bw[row_ids, (committed.emitted_count - 1).clamp_min(0).long()]
-            scatter_rows(selected_rope, state_rows, self.pool.last_rope_pos, committed.emitted_count > 0)
+            scatter_rows(
+                selected_rope, state_rows, self.pool.last_rope_pos, committed.emitted_count > 0,
+                memory_capacity=self.pool.memory_capacity,
+            )
             context_rope = torch.cat((previous_rope[:, None, :], t_rope_bw[:, :-1, :]), dim=1).reshape(b * w, 3)
 
         # Absorb committed pairs into draft KV cache (cache_only).
