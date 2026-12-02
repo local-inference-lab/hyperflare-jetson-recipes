@@ -29,6 +29,7 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import _seed_warmup_workspaces, _warmup_stream, capture_forwards
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
+from hyperflare_jetson_recipes.components.image_specs import QWEN35_IMAGE_SPEC
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.host_memory import release_unused
 from ignition.preparation.model import PreparedModel
@@ -462,8 +463,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     frontend_cfg = prepare_frontend(
         assets_dir,
         eos_token_ids=eos_ids,
-        image_profile="qwen" if vision_enabled else None,
-        qwen_model_type="qwen3_5",
+        image_spec=QWEN35_IMAGE_SPEC if vision_enabled else None,
     )
     if vision_enabled:
         # Cap auto-resize area to the prepared patch ceiling (2048 * 16^2 = 524,288 pixels)
