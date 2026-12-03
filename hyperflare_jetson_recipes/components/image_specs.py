@@ -47,3 +47,29 @@ QWEN35_IMAGE_SPEC = ImageProcessorSpec(
     },
     extract=_extract_qwen,
 )
+
+INKLING2_IMAGE_SPEC = ImageProcessorSpec(
+    profile="padded_grid",
+    label="padded-grid",
+    processor_fields={"processor_class": "Inkling2Processor"},
+    image_processor_key="image_processor",
+    image_processor_fields={
+        "image_processor_type": "Inkling2ImageProcessor",
+        "size": {"height": 40, "width": 40},
+        "image_mean": [0.5] * 3,
+        "image_std": [0.5] * 3,
+        "rescale_factor": 1 / 255,
+        "do_rescale": True,
+        "do_normalize": True,
+        "do_convert_rgb": True,
+    },
+    image_processor_exact_keys=True,
+    model_fields={"model_type": "inkling2"},
+    vision_fields={
+        "native_patch_size": 20,
+        "adapter_merge_size": 2,
+        "posemb_grid_size": 32,
+        "temporal_patch_size": 2,
+    },
+    default_preprocessor="processor_config.json",
+)
