@@ -8,15 +8,15 @@ from __future__ import annotations
 
 import torch
 
-from .pq2_q8_linear import Q8Linear, q8_0_embedding
+from .pq2_q8_linear import Q4Linear, Q8Linear, q4_0_embedding, q8_0_embedding
 
 
 class Q8CandidateSelector:
-    """DFlash2 low-rank bigram candidate selector with Q8_0 projection and codebooks."""
+    """DFlash2 low-rank bigram candidate selector with Q8_0 or Q4_0 projection and codebooks."""
 
     def __init__(
         self,
-        hidden_proj: Q8Linear,
+        hidden_proj: Q8Linear | Q4Linear,
         predecessor_qs: torch.Tensor,
         predecessor_scales: torch.Tensor,
         successor_qs: torch.Tensor,
@@ -25,6 +25,7 @@ class Q8CandidateSelector:
         vocab_size: int,
         rank: int,
         top_k: int,
+        quant_mode: str = "q8_0",
     ):
         self.hidden_proj = hidden_proj
         self.predecessor_qs = predecessor_qs
@@ -34,6 +35,7 @@ class Q8CandidateSelector:
         self.vocab_size = int(vocab_size)
         self.rank = int(rank)
         self.top_k = int(top_k)
+        self._embed = q4_0_embedding if quant_mode == "q4_0" else q8_0_embedding
 
     def prepare_features(self, hidden: torch.Tensor) -> torch.Tensor:
         """Project draft block hidden states [B, block, H] -> [B, block, rank]."""
@@ -55,7 +57,7 @@ class Q8CandidateSelector:
     ) -> torch.Tensor:
         """Compute predecessor-conditioned FP32 shortlist scores [B, top_k] for one draft position."""
         batch = predecessor.shape[0]
-        pred_emb = q8_0_embedding(
+        pred_emb = self._embed(
             self.predecessor_qs,
             self.predecessor_scales,
             predecessor.clamp(0, self.vocab_size - 1),
@@ -65,7 +67,7 @@ class Q8CandidateSelector:
         coded = pred_emb * selector_features[:, position]
         row_ids = ids[:, position]
         valid = (row_ids >= 0) & (row_ids < self.vocab_size)
-        succ_emb = q8_0_embedding(
+        succ_emb = self._embed(
             self.successor_qs,
             self.successor_scales,
             row_ids.clamp(0, self.vocab_size - 1).reshape(-1),

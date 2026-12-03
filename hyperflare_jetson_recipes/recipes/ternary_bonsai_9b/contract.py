@@ -9,11 +9,11 @@ from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
 from .config import IMAGE_TOKEN_ID, PAGE_TOKENS
+from .vision import FEATURES, MAX_IMAGES, PATCH_CAPACITIES
 
-PATCH_CAPACITIES = (256, 1024, 4096)
 VISION = {
-    "features_per_request": 1024,
-    "max_images": 4,
+    "features_per_request": FEATURES,
+    "max_images": MAX_IMAGES,
     "patches_per_feature": 4,
     "patch_capacities": list(PATCH_CAPACITIES),
 }

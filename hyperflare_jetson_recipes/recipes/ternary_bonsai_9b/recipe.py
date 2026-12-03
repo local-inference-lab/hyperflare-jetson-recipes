@@ -14,12 +14,12 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 from .bootstrap import PreparationConfig, TernaryBonsai9BParameters, prepare as prepare_model
 from .config import PAGE_TOKENS
 
-# Image feature slot: 1,024 BF16 vectors (4,096 patches / 4 merge) at width 4,096 = 8 MiB.
-VISION_SLOT_BYTES = 1_024 * 4_096 * 2
-# Float32 patch upload (4096 * 1536 * 4) + interpolation/position metadata (~24.25 MiB).
-VISION_INPUT_BYTES = 25_428_032
-# Q8_0 + F16 mmproj weights (~624 MB).
-VISION_TOWER_BYTES = 624_000_000
+# Image feature slot: 512 BF16 vectors (2,048 patches / 4 merge) at width 4,096 = 4 MiB.
+VISION_SLOT_BYTES = 512 * 4_096 * 2
+# Float32 patch upload (2048 * 1536 * 4) + interpolation/position metadata (~12.1 MiB).
+VISION_INPUT_BYTES = 12_714_048
+# Q2_K16 / Q4_A64 GPTQ mmproj weights (~179 MiB).
+VISION_TOWER_BYTES = 188_000_000
 VISION_BYTES = VISION_TOWER_BYTES + VISION_INPUT_BYTES
 
 
@@ -74,7 +74,7 @@ RECIPE = Recipe(
             architecture="qwen35_pq2",
             stored_bytes=2_417_000_000,
             device_bytes=2_500_000_000,
-            draft_bytes=1_627_000_000,
+            draft_bytes=870_000_000,
             expansion_bytes=256_000_000,
         ),
     ),
@@ -83,7 +83,7 @@ RECIPE = Recipe(
     parameters=TernaryBonsai9BParameters(
         max_concurrency=1,
         max_concurrency_limit=8,
-        prefill_chunk=512,
+        prefill_chunk=256,
         speculation=SpeculationParameters(
             draft_tokens=15,
             max_draft_tokens=15,
@@ -96,28 +96,28 @@ RECIPE = Recipe(
     ),
     verification_rows=0,
     benchmark_world_sizes=(1,),
-    max_images=4,
+    max_images=2,
     image_bytes=32 << 20,
-    # 24 GDN layers * (3*8192*2 + 32*128*128*2) + partial trunk (2.0 MiB) + draft (1.5 MiB) KV ~= 30.0 MiB/row;
-    # 8 GQA trunk (2.0 MiB) + 6 GQA draft (1.5 MiB) = 3.5 MiB/page (2.0 MiB plain).
+    # 24 GDN layers * (3*8192*2 + 32*128*128*2) + partial K4V8 trunk (1.56 MiB) + draft (1.17 MiB) KV ~= 27.9 MiB/row;
+    # 8 GQA trunk (1.5625 MiB) + 6 GQA draft (1.171875 MiB) = 2.734 MiB/page (1.5625 MiB plain).
     ranks=MappingProxyType({
         1: RankCosts(
-            30_032_384,
-            3_670_016,
+            29_229_568,
+            2_867_200,
             512 << 20,
             vision_bytes=VISION_BYTES,
             vision_slot_bytes=VISION_SLOT_BYTES,
-            image_state_row_bytes=30_032_640,
+            image_state_row_bytes=29_229_824,
         ),
     }),
     plain_ranks=MappingProxyType({
         1: RankCosts(
-            28_459_520,
-            2_097_152,
+            28_000_768,
+            1_638_400,
             512 << 20,
             vision_bytes=VISION_BYTES,
             vision_slot_bytes=VISION_SLOT_BYTES,
-            image_state_row_bytes=28_459_776,
+            image_state_row_bytes=28_001_024,
         ),
     }),
 )

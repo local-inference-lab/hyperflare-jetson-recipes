@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepare and export Ternary Bonsai 2 9B (PQ2_0 + Q8_0 ViT + Q8_0 DFlash2) for Helios on Jetson SM87."""
+"""Prepare and export Ternary Bonsai 2 9B (PQ2_0 + Q2/Q4 GPTQ ViT + Q4_0 DFlash2 + K4V8) for Helios on Jetson SM87."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -14,7 +15,6 @@ import torch
 
 from ignition.components.capacity import (
     batch_capacities,
-    prefill_capacities,
     request_capacity,
     speculative_shapes,
     speculative_token_capacity,
@@ -25,18 +25,19 @@ from ignition.components.state_transfer import StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.parameters import RecipeParameters
 from ignition.preparation.bootstrap import BasePreparationConfig
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import _seed_warmup_workspaces, _warmup_stream, capture_forwards
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
-from hyperflare_jetson_recipes.components.image_specs import QWEN35_IMAGE_SPEC
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.host_memory import release_unused
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-from hyperflare_jetson_recipes.components.flashinfer_attention import FlashInferFA2Workspace
+from hyperflare_jetson_recipes.components.fa2_sm87 import FA2SM87Workspace
+from hyperflare_jetson_recipes.components.image_specs import QWEN35_IMAGE_SPEC
 from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace
 from hyperflare_jetson_recipes.components.runtime_helpers import (
     PreparedBatch,
@@ -117,8 +118,16 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     dflash_enabled = config.dflash
     vision_enabled = config.vision_enabled
     patches = PATCH_CAPACITIES if vision_enabled else ()
+    transient_ctx = nullcontext if core_storage is None else core_storage.transient
+    # Seed cuBLAS/cuBLASLt workspaces on the dedicated warmup stream before any weight-load
+    # calibration or empty_cache() runs, keeping all non-capture BLAS state above EXTERNAL_FLOOR.
+    warm = _warmup_stream(device)
+    _seed_warmup_workspaces(warm, device)
 
-    with phase(progress, "Load Ternary Bonsai 2 9B GGUF weights"):
+    # Route loading/calibration temporaries through core_storage.transient(). Trunk and DFlash2
+    # repacking stay on default stream 0 (strictly ordered with DeviceRegion.grow()'s stream-0 memset);
+    # vision GPTQ cuBLAS/Cholesky calibration runs on warm above EXTERNAL_FLOOR.
+    with phase(progress, "Load Ternary Bonsai 2 9B GGUF weights"), transient_ctx():
         weights = Bonsai9BWeights.load(
             snapshot,
             device,
@@ -126,7 +135,9 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             load_dflash=dflash_enabled,
             mmproj_path=config.mmproj_path,
             dflash_path=config.dflash_path,
+            vision_stream=warm,
         )
+        torch.cuda.synchronize(device)
     cfg: Bonsai9BConfig = weights.config
     if dflash_enabled and weights.dflash is None:
         raise ValueError("DFlash2 requested, but no DFlash2 GGUF was loaded")
@@ -149,7 +160,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     if core_storage is not None:
         remaining_va = (core_storage.DEVICE_BASE + core_storage.RESERVATION_BYTES) - core_storage._device_cursor
         if remaining_va < 2 * total_memory:
-            usable_va = max(0, remaining_va - (256 << 20))
+            usable_va = max(0, remaining_va - (512 << 20))
             kv_va_budget = min(total_memory, (usable_va * 3) // 4)
             row_va_budget = min(total_memory, usable_va // 4)
 
@@ -194,6 +205,16 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 hidden=cfg.hidden,
                 image_slots=config.image_concurrency,
             )
+            # Move the 4 MiB feature arena into PersistentTensorArena (still in export_zero_ranges)
+            # so zero > 1 MiB retained tensors sit in PyTorch's 20 MiB large-slab self.pool.
+            old_arena = vision_state.arena
+            new_arena = persistent_empty(old_arena.shape, old_arena.dtype, device)
+            new_arena.zero_()
+            vision_state.arena = new_arena
+            del old_arena
+            torch.cuda.empty_cache()
+            if core_storage is not None:
+                core_storage.seal_low_window()
 
         max_tokens = max(config.prefill_chunk_size, slots, max_spec_tokens)
         max_dequant_elems = 2048 * cfg.hidden
@@ -203,10 +224,12 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             max_k=max(cfg.hidden, cfg.ssm_inner_size, cfg.intermediate),
             max_dequant_elems=max_dequant_elems,
         )
-        # Paged prefill >= 256 and vision ragged FA2 use disable_split_kv=True (0 bytes float workspace).
-        fi_float_bytes = 4 << 20
-        fi_int_bytes = 512 << 10
-        fi_ws = FlashInferFA2Workspace(device, float_bytes=fi_float_bytes, int_bytes=fi_int_bytes)
+        # Export a single prefill graph at prefill_chunk_size (prefill >= 256 disables split-KV).
+        prefill_sizes = (config.prefill_chunk_size,)
+        split_kv_tokens = max(slots, max_spec_tokens, *(c for c in prefill_sizes if c < 256))
+        fi_float_bytes = (2 << 20) if split_kv_tokens <= 64 else (4 << 20)
+        fi_int_bytes = 256 << 10
+        fi_ws = FA2SM87Workspace(device, float_bytes=fi_float_bytes, int_bytes=fi_int_bytes)
 
         gdn_layers: tuple[int, ...] = ()
         spec_rng = None
@@ -228,7 +251,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         "vision_slots": config.image_concurrency,
         "vision_patches": PATCHES if vision_enabled else 0,
         "vision_features": FEATURES if vision_enabled else 0,
-        "contract": "ternary_bonsai_9b.sm87.v5",
+        "contract": "ternary_bonsai_9b.sm87.v7",
     }
     identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 
@@ -259,7 +282,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         **({} if not vision_enabled else {**vision_inputs.buffers(), **vision_prefill.buffers()}),
     )
 
-    prefill_sizes = prefill_capacities(config.prefill_chunk_size)
+    prefill_sizes = (config.prefill_chunk_size,)
     batch_sizes = batch_capacities(config.max_active)
     forwards, signatures = {}, {}
     forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
@@ -378,15 +401,12 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     capture_targets = dict(forwards)
     peak_bytes = {}
     if config.compile_decoder:
-        from ignition.preparation.capture import _seed_warmup_workspaces, _warmup_stream
         from ignition.preparation.compilation import compile_forward
 
         compile_kinds = ("prefill", "decode", "resume", "speculative", "vision")
         to_compile = [name for name, sig in signatures.items() if sig.kind in compile_kinds]
-        warm = _warmup_stream(device)
-        _seed_warmup_workspaces(warm, device)
         with phase(progress, "Compile forwards with Inductor", total=len(to_compile)) as stage:
-            with torch.cuda.stream(warm):
+            with transient_ctx(), torch.cuda.stream(warm):
                 for name in to_compile:
                     pool.clear_for_preparation()
                     cf = compile_forward(forwards[name])
@@ -449,6 +469,10 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         eos_token_ids=eos_ids,
         image_spec=QWEN35_IMAGE_SPEC if vision_enabled else None,
     )
+    if vision_enabled:
+        # Cap auto-resize area to the prepared patch ceiling (2048 * 16^2 = 524,288 pixels)
+        # so Helios automatically downscales larger photos instead of rejecting them.
+        frontend_cfg["image"]["qwen"]["max_pixels"] = PATCHES * 256
 
     server_config = dict(
         identity=identity,

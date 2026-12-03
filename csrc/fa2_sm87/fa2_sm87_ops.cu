@@ -604,6 +604,102 @@ void fused_qk_norm_rope_kv_write_packed_k4v8(
   }
 }
 
+// Fused DFlash2 context K/V norm + full-128 YaRN RoPE + packed K4V8 KV-cache writer (all layers in one launch).
+// Grid: (num_layers * num_kv_heads, T), Block: 32 threads (1 warp per layer-head).
+template <bool USE_E2M1>
+__launch_bounds__(32, 8)
+__global__ void fused_dflash_context_kv_write_packed_k4v8_kernel(
+    const __nv_bfloat16* __restrict__ kv_all,   // [T, num_layers * 2 * num_kv_heads * 128]
+    const float* __restrict__ k_norm_all,       // [num_layers, 128]
+    const float* __restrict__ cos_buf,          // [T, 64]
+    const float* __restrict__ sin_buf,          // [T, 64]
+    const int64_t* __restrict__ slots,          // [T]
+    uint8_t* __restrict__ kv_cache_base,        // [pages, num_layers * (k_plane + ksf_plane + v_plane)]
+    int num_layers, int num_kv_heads, int page_size, float eps) {
+  constexpr int HD = 128;
+  const int lh = blockIdx.x;
+  const int tok = blockIdx.y;
+  const int lane = threadIdx.x;
+
+  const int64_t slot = slots[tok];
+  if (slot < 0) return;
+
+  const int layer = lh / num_kv_heads;
+  const int hkv = lh - layer * num_kv_heads;
+
+  const int kv_w = num_kv_heads * HD;
+  const int layer_in_w = 2 * kv_w;
+  const __nv_bfloat16* k_src =
+      kv_all + (static_cast<int64_t>(tok) * num_layers + layer) * layer_in_w + hkv * HD;
+  const __nv_bfloat16* v_src = k_src + kv_w;
+  const float* knw = k_norm_all + static_cast<int64_t>(layer) * HD;
+
+  const size_t k_plane = static_cast<size_t>(page_size) * num_kv_heads * 64u;
+  const size_t ksf_plane = static_cast<size_t>(page_size) * num_kv_heads * 8u;
+  const size_t v_plane = static_cast<size_t>(page_size) * num_kv_heads * 128u;
+  const size_t layer_bytes = k_plane + ksf_plane + v_plane;
+  const size_t page_stride = static_cast<size_t>(num_layers) * layer_bytes;
+
+  const size_t page = static_cast<size_t>(slot / page_size);
+  const size_t off = static_cast<size_t>(slot - static_cast<int64_t>(page) * page_size);
+  const size_t tok_head = off * static_cast<size_t>(num_kv_heads) + static_cast<size_t>(hkv);
+
+  uint8_t* layer_base = kv_cache_base + page * page_stride + static_cast<size_t>(layer) * layer_bytes;
+  uint8_t* kc_dst = layer_base + tok_head * 64u;
+  uint8_t* ksf_dst = layer_base + k_plane + tok_head * 8u;
+  auto* vc_dst = reinterpret_cast<__nv_fp8_e4m3*>(layer_base + k_plane + ksf_plane) + tok_head * 128u;
+
+  const float k0 = __bfloat162float(__ldg(k_src + lane));
+  const float k1 = __bfloat162float(__ldg(k_src + lane + 32));
+  const float k2 = __bfloat162float(__ldg(k_src + lane + 64));
+  const float k3 = __bfloat162float(__ldg(k_src + lane + 96));
+
+  vc_dst[lane]      = __nv_fp8_e4m3(__bfloat162float(__ldg(v_src + lane)));
+  vc_dst[lane + 32] = __nv_fp8_e4m3(__bfloat162float(__ldg(v_src + lane + 32)));
+  vc_dst[lane + 64] = __nv_fp8_e4m3(__bfloat162float(__ldg(v_src + lane + 64)));
+  vc_dst[lane + 96] = __nv_fp8_e4m3(__bfloat162float(__ldg(v_src + lane + 96)));
+
+  float sq = warp_reduce_sum_f32(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+  const float rrms = rsqrtf(sq * (1.0f / 128.0f) + eps);
+
+  const float n0 = k0 * rrms * __ldg(knw + lane);
+  const float n1 = k1 * rrms * __ldg(knw + lane + 32);
+  const float n2 = k2 * rrms * __ldg(knw + lane + 64);
+  const float n3 = k3 * rrms * __ldg(knw + lane + 96);
+
+  const float c0 = __ldg(cos_buf + static_cast<int64_t>(tok) * 64 + lane);
+  const float s0 = __ldg(sin_buf + static_cast<int64_t>(tok) * 64 + lane);
+  const float c1 = __ldg(cos_buf + static_cast<int64_t>(tok) * 64 + lane + 32);
+  const float s1 = __ldg(sin_buf + static_cast<int64_t>(tok) * 64 + lane + 32);
+
+  quantize_store_group16_warp<USE_E2M1>(n0 * c0 - n2 * s0, 0, kc_dst, ksf_dst);
+  quantize_store_group16_warp<USE_E2M1>(n1 * c1 - n3 * s1, 1, kc_dst, ksf_dst);
+  quantize_store_group16_warp<USE_E2M1>(n2 * c0 + n0 * s0, 2, kc_dst, ksf_dst);
+  quantize_store_group16_warp<USE_E2M1>(n3 * c1 + n1 * s1, 3, kc_dst, ksf_dst);
+}
+
+void fused_dflash_context_kv_write_packed_k4v8(
+    torch::Tensor kv_all, torch::Tensor k_norm_all, torch::Tensor cos_buf, torch::Tensor sin_buf,
+    torch::Tensor slots, torch::Tensor kv_cache_u8, int64_t num_layers, int64_t num_kv_heads,
+    int64_t page_size, double eps, bool use_e2m1) {
+  const int T = static_cast<int>(kv_all.size(0));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  dim3 grid(static_cast<unsigned>(num_layers * num_kv_heads), static_cast<unsigned>(T));
+  if (use_e2m1) {
+    fused_dflash_context_kv_write_packed_k4v8_kernel<true><<<grid, 32, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(kv_all.data_ptr()), k_norm_all.data_ptr<float>(),
+        cos_buf.data_ptr<float>(), sin_buf.data_ptr<float>(), slots.data_ptr<int64_t>(),
+        kv_cache_u8.data_ptr<uint8_t>(), static_cast<int>(num_layers),
+        static_cast<int>(num_kv_heads), static_cast<int>(page_size), static_cast<float>(eps));
+  } else {
+    fused_dflash_context_kv_write_packed_k4v8_kernel<false><<<grid, 32, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(kv_all.data_ptr()), k_norm_all.data_ptr<float>(),
+        cos_buf.data_ptr<float>(), sin_buf.data_ptr<float>(), slots.data_ptr<int64_t>(),
+        kv_cache_u8.data_ptr<uint8_t>(), static_cast<int>(num_layers),
+        static_cast<int>(num_kv_heads), static_cast<int>(page_size), static_cast<float>(eps));
+  }
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -616,4 +712,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("quantize_k4_pack", &quantize_k4_pack, "Quantize BF16 rows to packed group-16 K4 + UE4M3 SF");
   m.def("fused_qk_norm_rope_kv_write_packed_k4v8", &fused_qk_norm_rope_kv_write_packed_k4v8,
         "Fused QK-Norm + partial-RoPE + packed K4V8 KV-cache writer (head_dim=256)");
+  m.def("fused_dflash_context_kv_write_packed_k4v8", &fused_dflash_context_kv_write_packed_k4v8,
+        "Fused DFlash2 context K/V norm + YaRN RoPE + packed K4V8 writer (head_dim=128)");
 }

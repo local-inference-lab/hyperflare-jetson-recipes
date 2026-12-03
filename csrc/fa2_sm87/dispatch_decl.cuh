@@ -51,7 +51,10 @@ inline cudaError_t dispatch_paged_mask_swa(
     return launch_paged_fa2<SAME_KV_STRIDES, QT, HD, MaskMode::kCausal, false>(
         params, tmp_v, tmp_s, stream);
   }
-  if (sliding_window) return cudaErrorInvalidValue;
+  if (sliding_window) {
+    return launch_paged_fa2<SAME_KV_STRIDES, QT, HD, MaskMode::kNone, true>(
+        params, tmp_v, tmp_s, stream);
+  }
   return launch_paged_fa2<SAME_KV_STRIDES, QT, HD, MaskMode::kNone, false>(
       params, tmp_v, tmp_s, stream);
 }

@@ -13,6 +13,7 @@ from torch.utils.cpp_extension import load as load_cpp_extension
 from ignition.preparation.persistent import persistent_empty
 
 from .ptq1_0_linear import PTQ1Workspace, op_fused_fwht_1024_q8_pt_bf16, op_fwht_1024_bf16
+from .vit_q2q4 import op_vit_bias_add_inplace_bf16
 
 
 @lru_cache(maxsize=1)
@@ -154,6 +155,62 @@ def op_fused_dflash_qkv_norm_rope_bf16(
     )
 
 
+@torch.library.custom_op("bonsai9b::quantize_q8_32_q4_bf16", mutates_args=("out_q8",))
+def op_quantize_q8_32_q4_bf16(x: torch.Tensor, out_q8: torch.Tensor) -> None:
+    _pq2_q8_ext().quantize_q8_32_q4_bf16(x, out_q8)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_mmvq_bf16", mutates_args=("out",))
+def op_q4_0_mmvq_bf16(qs: torch.Tensor, scales: torch.Tensor, q8: torch.Tensor, out: torch.Tensor, K: int) -> None:
+    _pq2_q8_ext().q4_0_mmvq_bf16(qs, scales, q8, out, K)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_mmvq_softcap_fp32", mutates_args=("out_fp32",))
+def op_q4_0_mmvq_softcap_fp32(
+    qs: torch.Tensor, scales: torch.Tensor, q8: torch.Tensor, out_fp32: torch.Tensor, K: int, softcap: float,
+) -> None:
+    _pq2_q8_ext().q4_0_mmvq_softcap_fp32(qs, scales, q8, out_fp32, K, softcap)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_folded_head_add_softcap_fp32", mutates_args=("out_fp32",))
+def op_q4_0_folded_head_add_softcap_fp32(
+    qs: torch.Tensor, scales: torch.Tensor,
+    latent: torch.Tensor, bias: torch.Tensor, base_logits: torch.Tensor,
+    out_fp32: torch.Tensor, softcap: float,
+) -> None:
+    _pq2_q8_ext().q4_0_folded_head_add_softcap_fp32(qs, scales, latent, bias, base_logits, out_fp32, softcap)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_mmvq_swiglu_packed_bf16", mutates_args=("out",))
+def op_q4_0_mmvq_swiglu_packed_bf16(
+    up_gate_qs: torch.Tensor, up_gate_scales: torch.Tensor, q8: torch.Tensor, out: torch.Tensor, K: int,
+) -> None:
+    _pq2_q8_ext().q4_0_mmvq_swiglu_packed_bf16(up_gate_qs, up_gate_scales, q8, out, K)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_dequant_bf16", mutates_args=("out",))
+def op_q4_0_dequant_bf16(qs: torch.Tensor, scales: torch.Tensor, out: torch.Tensor) -> None:
+    _pq2_q8_ext().q4_0_dequant_bf16(qs, scales, out)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_embedding_bf16", mutates_args=("out",))
+def op_q4_0_embedding_bf16(
+    qs: torch.Tensor, scales: torch.Tensor, ids: torch.Tensor, out: torch.Tensor, vocab_size: int,
+) -> None:
+    _pq2_q8_ext().q4_0_embedding_bf16(qs, scales, ids, out, vocab_size)
+
+
+@torch.library.custom_op("bonsai9b::fused_dflash_block_attn_merge_bf16", mutates_args=("out",))
+def op_fused_dflash_block_attn_merge_bf16(
+    q: torch.Tensor, k_blk: torch.Tensor, v_blk: torch.Tensor,
+    o_ctx: torch.Tensor, lse_ctx_log2: torch.Tensor, ctx_seqlens: torch.Tensor,
+    out: torch.Tensor, blk: int,
+) -> None:
+    _pq2_q8_ext().fused_dflash_block_attn_merge_bf16(
+        q, k_blk, v_blk, o_ctx, lse_ctx_log2, ctx_seqlens, out, blk,
+    )
+
+
 def fwht_4096(
     x: torch.Tensor,
     signs: torch.Tensor | None,
@@ -197,11 +254,34 @@ def q8_0_embedding(
     return out.view(*ids.shape, hidden_size)
 
 
+def q4_0_embedding(
+    qs: torch.Tensor,
+    scales: torch.Tensor,
+    ids: torch.Tensor,
+    *,
+    vocab_size: int,
+    hidden_size: int,
+) -> torch.Tensor:
+    flat_ids = ids.reshape(-1).contiguous()
+    out = torch.empty((flat_ids.numel(), hidden_size), dtype=torch.bfloat16, device=qs.device)
+    op_q4_0_embedding_bf16(qs, scales, flat_ids, out, vocab_size)
+    return out.view(*ids.shape, hidden_size)
+
+
+def _sync_default_stream_if_needed(device: torch.device) -> None:
+    """Serialize non-blocking stream writes after CoreStorage DeviceRegion.grow()'s stream-0 memset."""
+    cur = torch.cuda.current_stream(device)
+    default = torch.cuda.default_stream(device)
+    if cur != default:
+        cur.wait_stream(default)
+
+
 def repack_pq2_0_persistent(w_pq2_gpu: torch.Tensor, out_features: int, in_features: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Repack GGUF PQ2_0 GPU bytes into persistent 16B-aligned (qs, scales)."""
     nb = out_features * (in_features // 128)
     qs = persistent_empty((nb * 8,), torch.int32, w_pq2_gpu.device)
     scales = persistent_empty((nb,), torch.float16, w_pq2_gpu.device)
+    _sync_default_stream_if_needed(w_pq2_gpu.device)
     _pq2_q8_ext().repack_pq2_0_aligned(w_pq2_gpu, qs, scales)
     return qs, scales
 
@@ -211,7 +291,18 @@ def repack_q8_0_persistent(w_q8_gpu: torch.Tensor, out_features: int, in_feature
     nb32 = out_features * (in_features // 32)
     qs = persistent_empty((nb32 * 8,), torch.int32, w_q8_gpu.device)
     scales = persistent_empty((nb32,), torch.float16, w_q8_gpu.device)
+    _sync_default_stream_if_needed(w_q8_gpu.device)
     _pq2_q8_ext().repack_q8_0_aligned(w_q8_gpu, qs, scales)
+    return qs, scales
+
+
+def quantize_q4_0_from_q8_0_persistent(w_q8_gpu: torch.Tensor, out_features: int, in_features: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize GGUF Q8_0 GPU bytes directly into persistent 16B-aligned Q4_0 (qs, scales)."""
+    nb32 = out_features * (in_features // 32)
+    qs = persistent_empty((nb32 * 4,), torch.int32, w_q8_gpu.device)
+    scales = persistent_empty((nb32,), torch.float16, w_q8_gpu.device)
+    _sync_default_stream_if_needed(w_q8_gpu.device)
+    _pq2_q8_ext().quantize_q4_0_from_q8_0_aligned(w_q8_gpu, qs, scales)
     return qs, scales
 
 
@@ -249,7 +340,7 @@ class PQ2Linear:
         K = self.in_features
         N = self.out_features
 
-        if M <= 16:
+        if M <= 16 or (K % 512 == 0 and K >= 512):
             if out is None:
                 out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
             if pre_rotated_q8 is not None:
@@ -280,7 +371,7 @@ class PQ2Linear:
                 src = rot
 
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // K)
+        chunk_rows = max(64, (max_elems // K) & ~63)
         if chunk_rows >= N:
             w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
             op_pq2_dequant_bf16(self.qs, self.scales, w_bf16)
@@ -328,7 +419,7 @@ class PQ2SwiGLU:
         K = self.in_features
         N = self.out_features
 
-        if M <= 16:
+        if M <= 16 or (K % 512 == 0 and K >= 512):
             out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
             q8 = pre_rotated_q8
             if q8 is None:
@@ -350,7 +441,7 @@ class PQ2SwiGLU:
                 src = x
 
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // (2 * K))
+        chunk_rows = max(32, (max_elems // (2 * K)) & ~31)
         bpr = K // 128
         w_bf16 = torch.empty((2 * min(chunk_rows, N), K), dtype=torch.bfloat16, device=x.device)
         chunks = []
@@ -404,13 +495,14 @@ class Q8Linear:
             return out
 
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // K)
+        chunk_rows = max(64, (max_elems // K) & ~63)
         if chunk_rows >= N:
             w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
             op_q8_0_dequant_bf16(self.qs, self.scales, w_bf16)
+            out = torch.mm(x, w_bf16.t())
             if self.bias is not None:
-                return torch.addmm(self.bias, x, w_bf16.t())
-            return torch.mm(x, w_bf16.t())
+                op_vit_bias_add_inplace_bf16(out, self.bias)
+            return out
         nb32 = K // 32
         w_bf16 = torch.empty((min(chunk_rows, N), K), dtype=torch.bfloat16, device=x.device)
         chunks = []
@@ -458,7 +550,7 @@ class Q8SwiGLU:
             return out
 
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // (2 * K))
+        chunk_rows = max(32, (max_elems // (2 * K)) & ~31)
         nb32 = K // 32
         w_bf16 = torch.empty((2 * min(chunk_rows, N), K), dtype=torch.bfloat16, device=x.device)
         chunks = []
@@ -468,6 +560,115 @@ class Q8SwiGLU:
             w_view = w_bf16[: 2 * rows]
             op_q8_0_dequant_bf16(
                 self.up_gate_qs[start * 2 * nb32 * 8 : end * 2 * nb32 * 8],
+                self.up_gate_scales[start * 2 * nb32 : end * 2 * nb32],
+                w_view,
+            )
+            ug = torch.mm(x, w_view.t()).view(M, rows, 2)
+            chunks.append(torch.nn.functional.silu(ug[:, :, 1]) * ug[:, :, 0])
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=1)
+
+
+class Q4Linear:
+    """Aligned Q4_0 linear: MMVQ/INT8-TC for M<=16, chunked dequant+cuBLAS for M>16."""
+
+    def __init__(
+        self,
+        qs: torch.Tensor,
+        scales: torch.Tensor,
+        out_features: int,
+        in_features: int,
+        *,
+        workspace: PTQ1Workspace,
+        bias: torch.Tensor | None = None,
+    ):
+        self.qs = qs
+        self.scales = scales
+        self.out_features = out_features
+        self.in_features = in_features
+        self.workspace = workspace
+        self.bias = bias
+
+    def __call__(self, x: torch.Tensor, *, pre_q8: torch.Tensor | None = None) -> torch.Tensor:
+        M = x.shape[0]
+        K = self.in_features
+        N = self.out_features
+        if M <= 16:
+            out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+            q8 = pre_q8
+            if q8 is None:
+                q8 = torch.empty((q8_32_bytes(M, K),), dtype=torch.uint8, device=x.device)
+                op_quantize_q8_32_q4_bf16(x.contiguous(), q8)
+            op_q4_0_mmvq_bf16(self.qs, self.scales, q8, out, K)
+            if self.bias is not None:
+                out = out + self.bias
+            return out
+
+        max_elems = self.workspace.max_dequant_elems
+        chunk_rows = max(64, (max_elems // K) & ~63)
+        if chunk_rows >= N:
+            w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
+            op_q4_0_dequant_bf16(self.qs, self.scales, w_bf16)
+            out = torch.mm(x, w_bf16.t())
+            if self.bias is not None:
+                op_vit_bias_add_inplace_bf16(out, self.bias)
+            return out
+        nb32 = K // 32
+        w_bf16 = torch.empty((min(chunk_rows, N), K), dtype=torch.bfloat16, device=x.device)
+        chunks = []
+        for start in range(0, N, chunk_rows):
+            end = min(start + chunk_rows, N)
+            rows = end - start
+            w_view = w_bf16[:rows]
+            op_q4_0_dequant_bf16(self.qs[start * nb32 * 4 : end * nb32 * 4], self.scales[start * nb32 : end * nb32], w_view)
+            chunks.append(torch.mm(x, w_view.t()))
+        out = torch.cat(chunks, dim=1)
+        if self.bias is not None:
+            out.add_(self.bias)
+        return out
+
+
+class Q4SwiGLU:
+    """Fused row-interleaved Q4_0 SwiGLU (up row 2r, gate row 2r+1) for M<=16, chunked dequant for M>16."""
+
+    def __init__(
+        self,
+        up_gate_qs: torch.Tensor,
+        up_gate_scales: torch.Tensor,
+        out_features: int,
+        in_features: int,
+        *,
+        workspace: PTQ1Workspace,
+    ):
+        self.up_gate_qs = up_gate_qs
+        self.up_gate_scales = up_gate_scales
+        self.out_features = out_features
+        self.in_features = in_features
+        self.workspace = workspace
+
+    def __call__(self, x: torch.Tensor, *, pre_q8: torch.Tensor | None = None) -> torch.Tensor:
+        M = x.shape[0]
+        K = self.in_features
+        N = self.out_features
+        if M <= 16:
+            out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+            q8 = pre_q8
+            if q8 is None:
+                q8 = torch.empty((q8_32_bytes(M, K),), dtype=torch.uint8, device=x.device)
+                op_quantize_q8_32_q4_bf16(x.contiguous(), q8)
+            op_q4_0_mmvq_swiglu_packed_bf16(self.up_gate_qs, self.up_gate_scales, q8, out, K)
+            return out
+
+        max_elems = self.workspace.max_dequant_elems
+        chunk_rows = max(32, (max_elems // (2 * K)) & ~31)
+        nb32 = K // 32
+        w_bf16 = torch.empty((2 * min(chunk_rows, N), K), dtype=torch.bfloat16, device=x.device)
+        chunks = []
+        for start in range(0, N, chunk_rows):
+            end = min(start + chunk_rows, N)
+            rows = end - start
+            w_view = w_bf16[: 2 * rows]
+            op_q4_0_dequant_bf16(
+                self.up_gate_qs[start * 2 * nb32 * 4 : end * 2 * nb32 * 4],
                 self.up_gate_scales[start * 2 * nb32 : end * 2 * nb32],
                 w_view,
             )
@@ -595,7 +796,7 @@ class Q2S128Linear:
         rot = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
         op_fwht_1024_bf16(x.contiguous(), None, False, rot)
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // K)
+        chunk_rows = max(64, (max_elems // K) & ~63)
         if chunk_rows >= N:
             w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
             op_q2_s128_dequant_bf16(self.qs, self.scales, w_bf16)
@@ -647,7 +848,7 @@ class Q2S128SwiGLU:
         rot = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
         op_fwht_1024_bf16(x.contiguous(), None, False, rot)
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // (2 * K))
+        chunk_rows = max(32, (max_elems // (2 * K)) & ~31)
         bpr = K // 128
         w_bf16 = torch.empty((2 * min(chunk_rows, N), K), dtype=torch.bfloat16, device=x.device)
         chunks = []

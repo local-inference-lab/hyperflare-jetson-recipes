@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qwen3.5-9B hybrid decoder for Ternary Bonsai 2 9B (aligned PQ2_0 + FWHT-4096 + M-RoPE + Vision + DFlash2 taps)."""
+"""Qwen3.5-9B hybrid decoder for Ternary Bonsai 2 9B (aligned PQ2_0 + FWHT-4096 + K4V8 FA2SM87 + Vision + DFlash2)."""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ import torch
 
 from ignition.preparation.persistent import persistent_copy
 
-from hyperflare_jetson_recipes.components.flashinfer_attention import (
-    FlashInferFA2Workspace,
-    FlashInferPagedAttention,
+from hyperflare_jetson_recipes.components.fa2_sm87 import (
+    FA2SM87PagedAttention,
+    FA2SM87Workspace,
+    op_fused_qk_norm_rope_kv_write_packed_k4v8,
 )
 from hyperflare_jetson_recipes.components.gated_delta_sm87 import gdn_forward
 from hyperflare_jetson_recipes.components.pq2_q8_linear import (
@@ -32,9 +33,8 @@ from hyperflare_jetson_recipes.components.ptq1_0_linear import (
     fused_add_rmsnorm,
     op_fused_add_rrms_bf16,
     op_fused_attn_sigmoid_gate_bf16,
-    op_fused_qk_norm_rope_kv_write_packed_fp8,
-    op_small_bf16_gemv,
-    op_small_bf16_gemv_norm,
+    op_small_q8_g128_gemv,
+    op_small_q8_g128_gemv_norm,
 )
 from hyperflare_jetson_recipes.components.runtime_helpers import rotary_positions
 
@@ -44,7 +44,7 @@ from .weights import Bonsai9BLayerWeights, Bonsai9BWeights, PQ2Weight
 
 
 class PreparedBonsai9BDecoder:
-    """Single-GPU SM87 Ternary Bonsai 2 9B decoder (24 GDN + 8 FlashInfer FA2 GQA)."""
+    """Single-GPU SM87 Ternary Bonsai 2 9B decoder (24 GDN + 8 vendored FA2SM87 K4V8 GQA)."""
 
     def __init__(
         self,
@@ -55,7 +55,7 @@ class PreparedBonsai9BDecoder:
         rows: int,
         max_pages: int,
         ptq1_ws: PTQ1Workspace,
-        fi_ws: FlashInferFA2Workspace,
+        fi_ws: FA2SM87Workspace,
         device: torch.device,
         vision_state=None,
         capture_target_layers: tuple[int, ...] = (),
@@ -82,9 +82,7 @@ class PreparedBonsai9BDecoder:
 
         self.lm_head = make_lin(weights.output_head)
 
-        first_attn_layer = next(i for i, k in enumerate(cfg.layers) if k == "full_attention")
-        sample_k, sample_v = pool.attention(first_attn_layer, cfg)
-        self.flashinfer_attn = FlashInferPagedAttention(
+        self.fa2_attn = FA2SM87PagedAttention(
             num_qo_heads=cfg.num_heads,
             num_kv_heads=cfg.num_kv_heads,
             head_dim_qk=cfg.head_dim,
@@ -93,11 +91,9 @@ class PreparedBonsai9BDecoder:
             max_tokens=tokens,
             batch_size=rows,
             max_pages=max_pages,
-            q_dtype=torch.bfloat16,
-            kv_dtype=torch.float8_e4m3fn,
-            k_cache_sample=sample_k,
-            v_cache_sample=sample_v,
+            kv_mode="k4v8_int4",
             workspace=fi_ws,
+            causal=True,
             window_left=-1,
             sm_scale=1.0 / math.sqrt(cfg.head_dim),
         )
@@ -132,7 +128,7 @@ class PreparedBonsai9BDecoder:
 
     def _rotate_and_quantize(self, x: torch.Tensor, signs: torch.Tensor | None):
         M, K = x.shape
-        if M <= 16:
+        if M <= 16 or (K % 512 == 0 and K >= 512):
             q8 = torch.empty((q8_128_pq2_bytes(M, K),), dtype=torch.uint8, device=x.device)
             if signs is not None:
                 op_fused_fwht_4096_q8_128_bf16(x.contiguous(), signs, q8)
@@ -147,7 +143,7 @@ class PreparedBonsai9BDecoder:
 
     def project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         M = hidden.shape[0]
-        if M <= 16 and self.lm_head.signs is not None:
+        if self.lm_head.signs is not None and (M <= 16 or self.config.hidden % 512 == 0):
             src = hidden.contiguous()
             rrms = torch.empty((M,), dtype=torch.float32, device=src.device)
             op_fused_add_rrms_bf16(src, None, rrms, float(self.config.rms_norm_eps))
@@ -195,7 +191,7 @@ class PreparedBonsai9BDecoder:
         state_idx = metadata.state_rows.to(torch.int32)
         hidden_signs = w.hadamard_signs.get(cfg.hidden)
 
-        self.flashinfer_attn.plan_device(metadata.page_table, cache_seqlens, metadata.query_start_loc)
+        self.fa2_attn.plan_device(metadata.page_table, cache_seqlens, metadata.query_start_loc)
 
         gdn_qkv_w = cfg.gdn_conv_channels
         v_heads = cfg.ssm_num_v_heads
@@ -208,12 +204,10 @@ class PreparedBonsai9BDecoder:
         )
 
         delta = None
-        use_rrms_small = self.tokens <= 8 and hidden_signs is not None
-        use_rrms_tc = self.tokens <= 16 and hidden_signs is not None
+        use_rrms_fused = hidden_signs is not None and (self.tokens <= 16 or cfg.hidden % 512 == 0)
         for ops in self.layer_ops:
             lw: Bonsai9BLayerWeights = ops["w"]
-            can_fuse_attn_rrms = use_rrms_small or (use_rrms_tc and lw.kind == "full_attention")
-            if can_fuse_attn_rrms:
+            if use_rrms_fused:
                 rrms = torch.empty((self.tokens,), dtype=torch.float32, device=self.device)
                 op_fused_add_rrms_bf16(hidden, delta, rrms, float(cfg.rms_norm_eps))
                 q8_in = torch.empty((q8_128_pq2_bytes(self.tokens, cfg.hidden),), dtype=torch.uint8, device=self.device)
@@ -234,21 +228,22 @@ class PreparedBonsai9BDecoder:
                 qkvz = ops["attn_qkvz"](normed, pre_rotated_q8=q8_in, pre_rotated_bf16=bf16_in)
                 qkv = qkvz[:, :gdn_qkv_w]
                 z = qkvz[:, gdn_qkv_w:]
-                if use_rrms_small:
-                    ab = torch.empty((self.tokens, 2 * v_heads), dtype=torch.bfloat16, device=self.device)
-                    op_small_bf16_gemv_norm(hidden, rrms, lw.attn_norm, lw.ssm_alpha_beta, ab)
-                elif self.tokens <= 8:
-                    ab = torch.empty((self.tokens, 2 * v_heads), dtype=torch.bfloat16, device=self.device)
-                    op_small_bf16_gemv(normed, lw.ssm_alpha_beta, ab)
+                ab = torch.empty((self.tokens, 2 * v_heads), dtype=torch.bfloat16, device=self.device)
+                if use_rrms_fused:
+                    op_small_q8_g128_gemv_norm(
+                        hidden, rrms, lw.attn_norm, lw.ssm_alpha_beta.qs, lw.ssm_alpha_beta.scales, ab
+                    )
                 else:
-                    ab = torch.nn.functional.linear(normed, lw.ssm_alpha_beta)
+                    op_small_q8_g128_gemv(normed, lw.ssm_alpha_beta.qs, lw.ssm_alpha_beta.scales, ab)
                 alpha = ab[:, :v_heads]
                 beta = ab[:, v_heads:]
                 conv_state, ssm_state = self.pool.recurrent(ops["gdn_layer_idx"])
                 conv_out = torch.empty((self.tokens, cfg.gdn_conv_channels), dtype=torch.bfloat16, device=self.device)
                 gdn_buf = torch.empty((self.tokens, v_heads, cfg.ssm_head_dim), dtype=torch.bfloat16, device=self.device)
                 ssm_out_op = ops["ssm_out"]
-                use_fused_gdn_q8 = self.tokens <= 16 and ssm_out_op.signs is not None
+                use_fused_gdn_q8 = ssm_out_op.signs is not None and (
+                    self.tokens <= 16 or (v_heads * cfg.ssm_head_dim) % 512 == 0
+                )
                 gdn_res = gdn_forward(
                     qkv, z, alpha, beta,
                     lw.ssm_conv1d, lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm,
@@ -271,8 +266,9 @@ class PreparedBonsai9BDecoder:
                         dtype=torch.uint8,
                         device=self.device,
                     )
+                    z_src = z if z.stride(1) == 1 else z.contiguous()
                     op_fused_gdn_norm_gate_perm_fwht_4096_q8_128(
-                        gdn_res, z.contiguous(), lw.ssm_norm, ssm_out_op.signs, gdn_q8,
+                        gdn_res, z_src, lw.ssm_norm, ssm_out_op.signs, gdn_q8,
                         float(cfg.rms_norm_eps), v_heads, cfg.ssm_num_k_heads, cfg.gdn_v_grouped,
                     )
                     attn_out = ssm_out_op(gdn_buf.view(self.tokens, -1), pre_rotated_q8=gdn_q8)
@@ -286,7 +282,7 @@ class PreparedBonsai9BDecoder:
                 trunk_kv_u8 = self.pool.pages["trunk_kv"]
                 attn_q = torch.empty((self.tokens, cfg.num_heads, cfg.head_dim), dtype=torch.bfloat16, device=self.device)
                 attn_gate = torch.empty((self.tokens, cfg.num_heads * cfg.head_dim), dtype=torch.bfloat16, device=self.device)
-                op_fused_qk_norm_rope_kv_write_packed_fp8(
+                op_fused_qk_norm_rope_kv_write_packed_k4v8(
                     qkv_all,
                     lw.attn_q_norm,
                     lw.attn_k_norm,
@@ -302,17 +298,20 @@ class PreparedBonsai9BDecoder:
                     cfg.num_heads,
                     cfg.num_kv_heads,
                     cfg.rms_norm_eps,
+                    False,
                 )
                 del qkv_all
                 attn_out_buf = torch.empty((self.tokens, cfg.num_heads, cfg.head_dim), dtype=torch.bfloat16, device=self.device)
-                attended = self.flashinfer_attn.run_packed(
+                attended = self.fa2_attn.run_packed(
                     attn_q, trunk_kv_u8, attn_layer_idx, self.num_attn_layers,
                     metadata.page_table, cache_seqlens,
                     metadata.query_start_loc, attn_out_buf, already_planned=True,
                 )
                 del attn_q
                 attn_out_op = ops["attn_output"]
-                if self.tokens <= 16 and attn_out_op.signs is not None:
+                if attn_out_op.signs is not None and (
+                    self.tokens <= 16 or (cfg.num_heads * cfg.head_dim) % 512 == 0
+                ):
                     attn_q8 = torch.empty(
                         (q8_128_pq2_bytes(self.tokens, cfg.num_heads * cfg.head_dim),),
                         dtype=torch.uint8,
@@ -329,7 +328,7 @@ class PreparedBonsai9BDecoder:
                 del attn_gate, attn_out_buf, attended
             del normed, q8_in, bf16_in
 
-            if use_rrms_tc:
+            if use_rrms_fused:
                 rrms_f = torch.empty((self.tokens,), dtype=torch.float32, device=self.device)
                 op_fused_add_rrms_bf16(hidden, attn_out, rrms_f, float(cfg.rms_norm_eps))
                 q8_f = torch.empty((q8_128_pq2_bytes(self.tokens, cfg.hidden),), dtype=torch.uint8, device=self.device)
@@ -357,7 +356,7 @@ class PreparedBonsai9BDecoder:
                 auxiliary[:, col : col + cfg.hidden].copy_(hidden)
                 delta = None
 
-        if use_rrms_tc and self.lm_head.signs is not None and metadata.sample_indices.numel() <= 16:
+        if use_rrms_fused and self.lm_head.signs is not None:
             rrms_out = torch.empty((self.tokens,), dtype=torch.float32, device=self.device)
             op_fused_add_rrms_bf16(hidden, delta, rrms_out, float(cfg.rms_norm_eps))
             sample_hidden = hidden[metadata.sample_indices].contiguous()
