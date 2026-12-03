@@ -423,11 +423,11 @@ class PreparedBatch:
 
 
 class PreparedGeneration:
-    def __init__(self, decoder, batch: PreparedBatch, completion, frame, sequence, *, vocabulary: int, device: torch.device, session):
+    def __init__(self, decoder, batch: PreparedBatch, completion, frame, sequence, *, vocabulary: int, device: torch.device, session, logits_dtype: torch.dtype = torch.bfloat16):
         self.decoder = decoder
         self.batch = batch
         b, rows = batch.inputs, batch.rows
-        logits_example = torch.zeros((rows, vocabulary), dtype=torch.bfloat16, device=device)
+        logits_example = torch.zeros((rows, vocabulary), dtype=logits_dtype, device=device)
         self.sampling = PreparedSampling(
             logits_example,
             batch.requests,
@@ -451,13 +451,13 @@ class PreparedGeneration:
 
 
 class PreparedResume:
-    def __init__(self, decoder, requests, pool, inputs: BatchInputs, completion, frame, sequence, *, rows: int, vocabulary: int, device: torch.device, session):
+    def __init__(self, decoder, requests, pool, inputs: BatchInputs, completion, frame, sequence, *, rows: int, vocabulary: int, device: torch.device, session, logits_dtype: torch.dtype = torch.bfloat16):
         self.decoder = decoder
         self.requests = requests
         self.pool = pool
         self.inputs = inputs
         self.rows = rows
-        logits_example = torch.zeros((rows, vocabulary), dtype=torch.bfloat16, device=device)
+        logits_example = torch.zeros((rows, vocabulary), dtype=logits_dtype, device=device)
         self.sampling = PreparedSampling(
             logits_example,
             requests,

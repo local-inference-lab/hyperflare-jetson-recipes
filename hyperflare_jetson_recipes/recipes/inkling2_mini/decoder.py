@@ -1,0 +1,442 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Prepared SM87 Inkling-2-Mini text decoder (48 logical visits, PTQ1_0+FWHT128 MoE, Q4_0 attn/head, FP8 KV)."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+from hyperflare_jetson_recipes.components.inkling2_sm87 import (
+    add2_bf16,
+    add3_bf16,
+    bf16_linear,
+    bf16_router_topk8,
+    op_attn_decode_k4v8,
+    op_attn_prefill_k4v8,
+    op_attn_verify_k4v8,
+    op_cross_pass_prepare,
+    op_cross_pass_probs,
+    op_gate_mix_rmsnorm,
+    op_norm_cat_cross_pass,
+    op_qkv_prep_write_k4v8_fused,
+    op_sconv_commit_batched,
+    op_sconv_dynamic,
+    op_sconv_static,
+    op_sigmoid_gate_strided_bf16,
+    op_softcap_fp32,
+    residual_mix,
+    rmsnorm_bf16,
+)
+from hyperflare_jetson_recipes.components.pq2_q8_linear import (
+    Q4Linear,
+    op_q4_0_mmvq_softcap_fp32,
+    op_quantize_q8_32_q4_bf16,
+    q4_0_embedding,
+    q8_32_bytes,
+)
+from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace
+from hyperflare_jetson_recipes.components.ptq1_0_moe import PTQ1MoE
+
+from .config import Inkling2MiniConfig
+from .pool import ContinuationPool
+from .weights import GateControllerWeights, Inkling2MiniLayerWeights, Inkling2MiniWeights
+
+
+class _PreparedPhysicalLayer:
+    """Reusable SM87 operators for one physical layer (shared across loop passes)."""
+
+    def __init__(self, lw: Inkling2MiniLayerWeights, cfg: Inkling2MiniConfig, ws: PTQ1Workspace):
+        self.w = lw
+        self.cfg = cfg
+        self.wq_gate = Q4Linear(lw.wq_gate.qs, lw.wq_gate.scales, lw.wq_gate.out_features, lw.wq_gate.in_features, workspace=ws)
+        self.wk_dv = Q4Linear(lw.wk_dv.qs, lw.wk_dv.scales, lw.wk_dv.out_features, lw.wk_dv.in_features, workspace=ws)
+        self.wv_dv = Q4Linear(lw.wv_dv.qs, lw.wv_dv.scales, lw.wv_dv.out_features, lw.wv_dv.in_features, workspace=ws)
+        self.wo_ud = Q4Linear(lw.wo_ud.qs, lw.wo_ud.scales, lw.wo_ud.out_features, lw.wo_ud.in_features, workspace=ws)
+        self.moe = PTQ1MoE(
+            lw.w13_weight,
+            lw.w2_weight,
+            hidden_size=cfg.hidden,
+            intermediate_size=cfg.intermediate,
+            use_fwht128=(cfg.expert_rotation == "fwht_128"),
+            signs_in=lw.fwht128_signs_in,
+            signs_down=lw.fwht128_signs_down,
+            gate_softcap=cfg.mlp_gate_softcap,
+            up_softcap=cfg.mlp_up_softcap,
+            decode_w13_mode=0,
+            decode_w2_mode=3,
+        )
+
+
+class PreparedInkling2MiniDecoder:
+    """Single-GPU SM87 Inkling-2-Mini text decoder for Helios prefill, decode, verify, and resume."""
+
+    def __init__(
+        self,
+        weights: Inkling2MiniWeights,
+        pool: ContinuationPool,
+        *,
+        tokens: int,
+        rows: int,
+        mode: str,
+        ptq1_ws: PTQ1Workspace,
+        device: torch.device,
+        num_decode_splits: int = 8,
+        capture_target_layers: tuple[int, ...] = (),
+        vision_state=None,
+    ):
+        self.weights = weights
+        self.config = weights.config
+        self.pool = pool
+        self.tokens = tokens
+        self.rows = rows
+        self.mode = mode
+        self.device = device
+        self.num_decode_splits = num_decode_splits
+        self.capture_target_layers = tuple(int(i) for i in capture_target_layers)
+        self.capture_tap_set = frozenset(self.capture_target_layers)
+        self.last_auxiliary: torch.Tensor | None = None
+        self.vision_state = vision_state
+
+        self.physical_layers = tuple(_PreparedPhysicalLayer(lw, weights.config, ptq1_ws) for lw in weights.layers)
+        self.lm_head = Q4Linear(
+            weights.unembed.qs,
+            weights.unembed.scales,
+            weights.unembed.out_features,
+            weights.unembed.in_features,
+            workspace=ptq1_ws,
+        )
+        self.num_cross_pass_streams = 4 * (self.config.loop.core_end - self.config.loop.core_start)
+        self.qk_scale = self.config.head_dim ** -0.5
+
+    def project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Project normalized BF16 hidden states to FP32 softcapped logits over valid_vocabulary."""
+        h_c = hidden.contiguous()
+        M, K = int(h_c.shape[0]), int(h_c.shape[1])
+        N = self.lm_head.out_features
+        if M <= 16:
+            q8 = torch.empty((q8_32_bytes(M, K),), dtype=torch.uint8, device=h_c.device)
+            op_quantize_q8_32_q4_bf16(h_c, q8)
+            out = torch.empty((M, N), dtype=torch.float32, device=h_c.device)
+            op_q4_0_mmvq_softcap_fp32(
+                self.lm_head.qs, self.lm_head.scales, q8, out, K, float(self.config.final_logit_softcapping),
+            )
+            return out
+        raw = self.lm_head(h_c)
+        out = torch.empty(raw.shape, dtype=torch.float32, device=raw.device)
+        op_softcap_fp32(raw, out, self.config.final_logit_softcapping)
+        return out
+
+    def _apply_message_gate(
+        self,
+        hidden_fp32: torch.Tensor,
+        ctrl: GateControllerWeights,
+        norm_w: torch.Tensor,
+        n0: torch.Tensor,
+        n1: torch.Tensor,
+        probs: torch.Tensor,
+        stream_idx: int,
+    ) -> torch.Tensor:
+        T, H = hidden_fp32.shape
+        cat = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=hidden_fp32.device)
+        op_norm_cat_cross_pass(hidden_fp32, n0, n1, probs, cat, stream_idx, self.num_cross_pass_streams, self.config.rms_norm_eps)
+        fg = bf16_linear(bf16_linear(cat, ctrl.down), ctrl.forget_gain)
+        out = torch.empty((T, H), dtype=torch.bfloat16, device=hidden_fp32.device)
+        op_gate_mix_rmsnorm(
+            hidden_fp32, n0, n1, probs, fg, norm_w, out,
+            stream_idx, self.num_cross_pass_streams, self.config.rms_norm_eps,
+        )
+        return out
+
+    def __call__(self, metadata, *, return_verify_extras: bool = False):
+        w = self.weights
+        cfg = self.config
+        m = metadata
+        T = self.tokens
+        B = self.rows
+        H = cfg.hidden
+        Hq = cfg.num_heads
+        Hkv = cfg.num_kv_heads
+        D = cfg.head_dim
+        Dr = cfg.d_rel
+        eps = cfg.rms_norm_eps
+        is_decode = (self.mode == "decode")
+        is_verify = (self.mode == "verify")
+        commit_sconv = not is_verify
+        verify_splits = 16 if T == 4 else 24
+
+        state_rows_i32 = m.state_rows.to(torch.int32).contiguous()
+        starts_i32 = m.starts.to(torch.int32).contiguous()
+        lengths_i32 = m.lengths.to(torch.int32).contiguous()
+        cu_q_i32 = m.query_start_loc.to(torch.int32).contiguous()
+        req_i32 = m.requests.to(torch.int32).contiguous()
+        positions_i64 = m.positions.to(torch.int64).contiguous()
+        page_table_i32 = m.page_table.to(torch.int32).contiguous()
+
+        # Token embeddings (Q4_0) -> embed_norm -> zero out padding tokens (pos < 0)
+        embedded = q4_0_embedding(
+            w.embed.qs, w.embed.scales, m.token_ids.to(torch.int32),
+            vocab_size=w.embed.out_features, hidden_size=H,
+        )
+        partial = rmsnorm_bf16(embedded, w.embed_norm, eps)
+        del embedded
+        if self.vision_state is not None and self.mode == "prefill":
+            self.vision_state.inject(m, partial)
+        partial = torch.where((positions_i64 >= 0)[:, None], partial, 0)
+
+        blocks: tuple[torch.Tensor, ...] = ()
+        prelude_blocks: tuple[torch.Tensor, ...] = ()
+        prelude_partial: torch.Tensor | None = None
+        cross_pass: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        taps: list[torch.Tensor] = []
+        sconv_records: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+        partial_o = (
+            torch.empty((B, Hq, self.num_decode_splits, D), dtype=torch.float32, device=self.device)
+            if is_decode
+            else (
+                torch.empty((T, Hq, verify_splits, D), dtype=torch.float32, device=self.device)
+                if is_verify
+                else None
+            )
+        )
+        partial_ml = (
+            torch.empty((B, Hq, self.num_decode_splits, 2), dtype=torch.float32, device=self.device)
+            if is_decode
+            else (
+                torch.empty((T, Hq, verify_splits, 2), dtype=torch.float32, device=self.device)
+                if is_verify
+                else None
+            )
+        )
+
+        for visit, (phys, pass_idx) in enumerate(cfg.visits):
+            if phys == cfg.loop.core_start:
+                if pass_idx == 0:
+                    prelude_blocks = blocks
+                    prelude_partial = partial
+                else:
+                    s0, s1 = (*blocks[len(prelude_blocks) + 1 :], partial)
+                    n0 = torch.empty((T, H), dtype=torch.bfloat16, device=self.device)
+                    n1 = torch.empty((T, H), dtype=torch.bfloat16, device=self.device)
+                    diff = torch.empty((T, H), dtype=torch.float32, device=self.device)
+                    op_cross_pass_prepare(s0, s1, n0, n1, diff, eps)
+                    probs = torch.empty((T, self.num_cross_pass_streams), dtype=torch.float32, device=self.device)
+                    op_cross_pass_probs(diff, w.cross_pass_queries_t, probs)
+                    del diff, s0, s1
+                    cross_pass = (n0, n1, probs)
+                    del n0, n1, probs
+                    blocks = prelude_blocks
+                    partial = prelude_partial
+            elif phys >= cfg.loop.core_end and cross_pass is not None:
+                cross_pass = None
+                prelude_blocks = ()
+                prelude_partial = None
+
+            if visit in self.capture_tap_set:
+                taps.append(partial)
+
+            pl = self.physical_layers[phys]
+            lw = pl.w
+            local = lw.is_local
+            use_cp = (pass_idx > 0)
+
+            # 1. Attention input streams (AttnRes + optional cross-pass MessageGate + RMSNorm)
+            if not use_cp:
+                if lw.attn_query is None:
+                    q_in = k_in = v_in = rmsnorm_bf16(partial, lw.input_norms[0], eps)
+                else:
+                    streams = residual_mix([*blocks, partial], lw.attn_query, norms=list(lw.input_norms), eps=eps)
+                    if local:
+                        q_in = k_in = v_in = streams[0]
+                    else:
+                        q_in, k_in, v_in = streams
+                    del streams
+                shared_qkv = local
+            else:
+                assert cross_pass is not None and lw.controllers is not None
+                n0, n1, probs = cross_pass
+                dests = residual_mix([*blocks, partial], lw.attn_query, norms=None, eps=eps)
+                base_s = 4 * (phys - cfg.loop.core_start)
+                ctrl = lw.controllers
+                if local:
+                    h0 = dests[0]
+                    nw0 = lw.input_norms[0]
+                    q_in = self._apply_message_gate(h0, ctrl.q, nw0, n0, n1, probs, base_s + 0)
+                    k_in = self._apply_message_gate(h0, ctrl.k, nw0, n0, n1, probs, base_s + 1)
+                    v_in = self._apply_message_gate(h0, ctrl.v, nw0, n0, n1, probs, base_s + 2)
+                    del h0
+                else:
+                    q_in = self._apply_message_gate(dests[0], ctrl.q, lw.input_norms[0], n0, n1, probs, base_s + 0)
+                    k_in = self._apply_message_gate(dests[1], ctrl.k, lw.input_norms[1], n0, n1, probs, base_s + 1)
+                    v_in = self._apply_message_gate(dests[2], ctrl.v, lw.input_norms[2], n0, n1, probs, base_s + 2)
+                del dests, n0, n1, probs
+                shared_qkv = False
+
+            # 2. QKV + Gate + Rel + Sink projections
+            q_width = Hq * D
+            if T <= 16 and shared_qkv:
+                q8_shared = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
+                op_quantize_q8_32_q4_bf16(q_in.contiguous(), q8_shared)
+                qg = pl.wq_gate(q_in, pre_q8=q8_shared)
+                k_proj = pl.wk_dv(k_in, pre_q8=q8_shared)
+                v_proj = pl.wv_dv(v_in, pre_q8=q8_shared)
+                del q8_shared
+            else:
+                qg = pl.wq_gate(q_in)
+                k_proj = pl.wk_dv(k_in)
+                v_proj = pl.wv_dv(v_in)
+
+            wr_sink_out = bf16_linear(q_in, lw.wr_sink)
+            rel_raw = wr_sink_out[:, : Hq * Dr]
+            sinks = wr_sink_out[:, Hq * Dr :]
+
+            # 3. Causal k=4 KV short convolutions (static on local, dynamic on global)
+            k_hist, v_hist = self.pool.kv_sconv_histories(visit)
+            k_conv = torch.empty_like(k_proj)
+            v_conv = torch.empty_like(v_proj)
+            if local:
+                del q_in, k_in, v_in
+                op_sconv_static(k_proj, lw.k_sconv_static, k_hist, state_rows_i32, starts_i32, lengths_i32, cu_q_i32, k_conv, commit_sconv)
+                op_sconv_static(v_proj, lw.v_sconv_static, v_hist, state_rows_i32, starts_i32, lengths_i32, cu_q_i32, v_conv, commit_sconv)
+            else:
+                assert lw.k_sconv_proj is not None and lw.v_sconv_proj is not None
+                k_dw = bf16_linear(k_in, lw.k_sconv_proj).view(T, Hkv, 4)
+                v_dw = bf16_linear(v_in, lw.v_sconv_proj).view(T, Hkv, 4)
+                del q_in, k_in, v_in
+                op_sconv_dynamic(
+                    k_proj, lw.k_sconv_static, k_dw, k_hist,
+                    state_rows_i32, starts_i32, lengths_i32, cu_q_i32, k_conv, Hkv, D, commit_sconv,
+                )
+                op_sconv_dynamic(
+                    v_proj, lw.v_sconv_static, v_dw, v_hist,
+                    state_rows_i32, starts_i32, lengths_i32, cu_q_i32, v_conv, Hkv, D, commit_sconv,
+                )
+                del k_dw, v_dw
+
+            # 4. Single-launch fused Q(strided from qg)/Rel clip+logscale & K4_int4 + FP8-V write
+            k_cache, ksf_cache, v_cache, ring_len = self.pool.kv_caches(visit)
+            q_ready = torch.empty((T, Hq, D), dtype=torch.bfloat16, device=self.device)
+            rel_ready = torch.empty((T, Hq, Dr), dtype=torch.bfloat16, device=self.device)
+            op_qkv_prep_write_k4v8_fused(
+                qg, lw.q_l2_clip,
+                rel_raw, lw.rel_l2_clip,
+                k_conv.view(T, Hkv, D), v_conv.view(T, Hkv, D),
+                q_ready, rel_ready,
+                k_cache, ksf_cache, v_cache,
+                positions_i64, req_i32, state_rows_i32, page_table_i32,
+                ring_len,
+                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                not local, cfg.log_scaling_n_floor, cfg.log_scaling_alpha, eps,
+            )
+            del rel_raw, k_conv, v_conv
+
+            # 5. Attention (K4_int4 + FP8-V KV + fused RPB + attention sinks)
+            window_size = cfg.sliding_window if local else 0
+            if is_decode:
+                assert partial_o is not None and partial_ml is not None
+                attn_out = torch.empty((T, Hq, D), dtype=torch.bfloat16, device=self.device)
+                op_attn_decode_k4v8(
+                    q_ready, rel_ready, lw.rpb_rows, sinks,
+                    k_cache, ksf_cache, v_cache,
+                    state_rows_i32, starts_i32, lengths_i32, page_table_i32,
+                    partial_o, partial_ml, attn_out,
+                    ring_len, window_size, self.num_decode_splits, self.qk_scale,
+                )
+            elif is_verify:
+                assert partial_o is not None and partial_ml is not None
+                attn_out = torch.empty((T, Hq, D), dtype=torch.bfloat16, device=self.device)
+                op_attn_verify_k4v8(
+                    q_ready, rel_ready, lw.rpb_rows, sinks,
+                    k_cache, ksf_cache, v_cache,
+                    state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
+                    partial_o, partial_ml, attn_out,
+                    ring_len, window_size, m.max_query_tokens, verify_splits, self.qk_scale,
+                )
+            else:
+                attn_out = torch.zeros((T, Hq, D), dtype=torch.bfloat16, device=self.device)
+                op_attn_prefill_k4v8(
+                    q_ready, rel_ready, lw.rpb_rows, sinks,
+                    k_cache, ksf_cache, v_cache,
+                    state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
+                    attn_out, ring_len, window_size, m.max_query_tokens, self.qk_scale,
+                )
+            del q_ready, rel_ready, sinks, wr_sink_out
+
+            # 6. Strided sigmoid head gate -> wo_ud (Q4_0) -> post-attention sconv
+            attn_gated = torch.empty((T, q_width), dtype=torch.bfloat16, device=self.device)
+            op_sigmoid_gate_strided_bf16(attn_out.view(T, q_width), qg, attn_gated)
+            del attn_out, qg
+            attn_raw = pl.wo_ud(attn_gated)
+            del attn_gated
+            attn_hist, mlp_hist = self.pool.out_sconv_histories(visit)
+            attn = torch.empty_like(attn_raw)
+            op_sconv_static(attn_raw, lw.attn_sconv, attn_hist, state_rows_i32, starts_i32, lengths_i32, cu_q_i32, attn, commit_sconv)
+
+            # 7. MLP input (AttnRes + optional cross-pass MessageGate + RMSNorm)
+            is_boundary = (phys % cfg.residual_block) == 0
+            mlp_sources = [*blocks, partial, attn] if is_boundary else [*blocks, partial]
+            mlp_addend = None if is_boundary else attn
+            if not use_cp:
+                mlp_in = residual_mix(mlp_sources, lw.mlp_query, norms=[lw.mlp_norm], addend=mlp_addend, eps=eps)[0]
+            else:
+                assert cross_pass is not None and lw.controllers is not None
+                n0, n1, probs = cross_pass
+                mlp_dest = residual_mix(mlp_sources, lw.mlp_query, norms=None, addend=mlp_addend, eps=eps)[0]
+                base_s = 4 * (phys - cfg.loop.core_start)
+                mlp_in = self._apply_message_gate(mlp_dest, lw.controllers.mlp, lw.mlp_norm, n0, n1, probs, base_s + 3)
+                del mlp_dest, n0, n1, probs
+            del mlp_sources, mlp_addend
+
+            # 8. Fused BF16 Top-8 router -> native packed PTQ1_0 + FWHT-128 MoE -> post-MLP sconv
+            topk_ids, topk_weights = bf16_router_topk8(mlp_in, lw.router_w, lw.router_bias, route_scale=cfg.route_scale)
+            mlp_raw = pl.moe(mlp_in, topk_ids, topk_weights)
+            del mlp_in, topk_ids, topk_weights
+            mlp = torch.empty_like(mlp_raw)
+            op_sconv_static(mlp_raw, lw.mlp_sconv, mlp_hist, state_rows_i32, starts_i32, lengths_i32, cu_q_i32, mlp, commit_sconv)
+
+            if not commit_sconv:
+                sconv_records.append((k_proj, v_proj, attn_raw, mlp_raw))
+            del k_proj, v_proj, attn_raw, mlp_raw
+
+            # 9. Residual block state update (fused FP32-accum BF16 add)
+            if is_boundary:
+                blocks = (*blocks, partial)
+                partial = add2_bf16(attn, mlp)
+            else:
+                partial = add3_bf16(partial, attn, mlp)
+            del attn, mlp
+
+        del partial_o, partial_ml
+        # Final AttnRes output mix + final RMSNorm -> gather sampled positions -> softcapped FP32 logits
+        normalized = residual_mix([*blocks, partial], w.output_query, norms=[w.final_norm], eps=eps)[0]
+        del blocks, partial
+        if len(cfg.visits) in self.capture_tap_set:
+            taps.append(normalized)
+        auxiliary = torch.stack(taps, dim=1) if taps else None
+        del taps
+        self.last_auxiliary = auxiliary
+        sampled_hidden = normalized[m.sample_indices].contiguous()
+        del normalized
+        logits = self.project_logits(sampled_hidden)
+        if return_verify_extras:
+            return sampled_hidden, logits, auxiliary, tuple(sconv_records)
+        return sampled_hidden, logits
+
+
+def commit_sconv_records(
+    pool: ContinuationPool,
+    records: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], ...],
+    state_rows_i32: torch.Tensor,
+    starts_i32: torch.Tensor,
+    accepted_counts_i32: torch.Tensor,
+    cu_q_i32: torch.Tensor,
+) -> None:
+    """Commit only accepted tokens [0..accepted_counts-1] into all 48x4 Inkling-2-Mini sconv histories (4 batched launches)."""
+    kv_pool = pool.region("kv_sconv")
+    out_pool = pool.region("out_sconv")
+    op_sconv_commit_batched(torch.stack([r[0] for r in records], dim=0), kv_pool, 0, state_rows_i32, starts_i32, accepted_counts_i32, cu_q_i32)
+    op_sconv_commit_batched(torch.stack([r[1] for r in records], dim=0), kv_pool, 1, state_rows_i32, starts_i32, accepted_counts_i32, cu_q_i32)
+    op_sconv_commit_batched(torch.stack([r[2] for r in records], dim=0), out_pool, 0, state_rows_i32, starts_i32, accepted_counts_i32, cu_q_i32)
+    op_sconv_commit_batched(torch.stack([r[3] for r in records], dim=0), out_pool, 1, state_rows_i32, starts_i32, accepted_counts_i32, cu_q_i32)
