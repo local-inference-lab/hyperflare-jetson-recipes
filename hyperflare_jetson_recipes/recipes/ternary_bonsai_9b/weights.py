@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Load Ternary Bonsai 2 9B weights: aligned PQ2_0 trunk + Q8_0 ViT mmproj + Q8_0 DFlash2."""
+"""Load Ternary Bonsai 2 9B weights: aligned PQ2_0 trunk + Q2/Q4 GPTQ ViT + Q8_0 DFlash2."""
 
 from __future__ import annotations
 
@@ -10,20 +10,19 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import active_core_storage, persistent_copy
 
 from hyperflare_jetson_recipes.components.pq2_q8_linear import (
+    quantize_q4_0_from_q8_0_persistent,
     repack_pq2_0_persistent,
-    repack_q8_0_persistent,
 )
 from hyperflare_jetson_recipes.gguf_reader import (
-    GGML_TYPE_F16,
-    GGML_TYPE_F32,
     GGML_TYPE_PQ2_0,
     GGML_TYPE_Q8_0,
     GGUFReader,
 )
 from .config import Bonsai9BConfig
+from .vision import Bonsai9BVisionWeights, load_vision_weights_q2q4_gptq
 
 
 @dataclass
@@ -38,10 +37,19 @@ class PQ2Weight:
 
 
 @dataclass
-class Q8Weight:
+class Q4Weight:
     name: str
-    qs: torch.Tensor       # persistent int8 [N * (K // 32) * 32]
+    qs: torch.Tensor       # persistent int32 [N * (K // 32) * 4]
     scales: torch.Tensor   # persistent float16 [N * (K // 32)]
+    out_features: int
+    in_features: int
+
+
+@dataclass
+class Q8G128Weight:
+    name: str
+    qs: torch.Tensor       # persistent int8 [N, K]
+    scales: torch.Tensor   # persistent float16 [N, K // 128]
     out_features: int
     in_features: int
 
@@ -62,7 +70,7 @@ class Bonsai9BLayerWeights:
     # Linear attention (GDN)
     attn_qkvz_packed: PQ2Weight | None = None
     ssm_out: PQ2Weight | None = None
-    ssm_alpha_beta: torch.Tensor | None = None  # BF16 [64, 4096]
+    ssm_alpha_beta: Q8G128Weight | None = None  # Q8_G128 [64, 4096]
     ssm_a: torch.Tensor | None = None           # F32 [32]
     ssm_dt_bias: torch.Tensor | None = None     # F32 [32]
     ssm_conv1d: torch.Tensor | None = None      # F32 [8192, 4]
@@ -70,64 +78,33 @@ class Bonsai9BLayerWeights:
 
 
 @dataclass
-class VisionBlockWeights:
-    ln1_weight: torch.Tensor         # F32 [1152]
-    ln1_bias: torch.Tensor           # F32 [1152]
-    ln2_weight: torch.Tensor         # F32 [1152]
-    ln2_bias: torch.Tensor           # F32 [1152]
-    attn_qkv: Q8Weight               # [3456, 1152]
-    attn_qkv_bias: torch.Tensor      # BF16 [3456]
-    attn_out: Q8Weight               # [1152, 1152]
-    attn_out_bias: torch.Tensor      # BF16 [1152]
-    ffn_up: Q8Weight                 # [4304, 1152]
-    ffn_up_bias: torch.Tensor        # BF16 [4304]
-    ffn_down_weight: torch.Tensor    # BF16 [1152, 4304] (F16 in GGUF because 4304 % 32 != 0)
-    ffn_down_bias: torch.Tensor      # BF16 [1152]
-
-
-@dataclass
-class Bonsai9BVisionWeights:
-    patch_embd_weight: torch.Tensor     # BF16 [1152, 1536]
-    patch_embd_bias: torch.Tensor       # BF16 [1152]
-    position_embd_weight: torch.Tensor  # BF16 [2304, 1152]
-    blocks: tuple[VisionBlockWeights, ...]
-    post_ln_weight: torch.Tensor        # F32 [1152]
-    post_ln_bias: torch.Tensor          # F32 [1152]
-    mm_0: Q8Weight                      # [4608, 4608]
-    mm_0_bias: torch.Tensor             # BF16 [4608]
-    mm_2: Q8Weight                      # [4096, 4608]
-    mm_2_bias: torch.Tensor             # BF16 [4096]
-    allocated_bytes: int
-
-
-@dataclass
 class DFlashLayerWeights:
     index: int
     attn_norm: torch.Tensor          # F32 [4096]
-    attn_conv_proj: Q8Weight         # [1024, 4096]
+    attn_conv_proj: Q4Weight         # [1024, 4096]
     attn_conv_base: torch.Tensor     # BF16 [2, 2, 4096]
-    attn_qkv_packed: Q8Weight        # [6144, 4096]
+    attn_qkv_packed: Q4Weight        # [6144, 4096]
     attn_q_norm: torch.Tensor        # F32 [128]
     attn_k_norm: torch.Tensor        # F32 [128]
-    attn_output: Q8Weight            # [4096, 4096]
+    attn_output: Q4Weight            # [4096, 4096]
     ffn_norm: torch.Tensor           # F32 [4096]
-    ffn_conv_proj: Q8Weight          # [1024, 4096]
+    ffn_conv_proj: Q4Weight          # [1024, 4096]
     ffn_conv_base: torch.Tensor      # BF16 [2, 2, 4096]
-    ffn_up_gate: Q8Weight            # row-interleaved [2*12288, 4096]
-    ffn_down: Q8Weight               # [4096, 12288]
+    ffn_up_gate: Q4Weight            # row-interleaved [2*12288, 4096]
+    ffn_down: Q4Weight               # [4096, 12288]
 
 
 @dataclass
 class Bonsai9BDFlashWeights:
-    fc: Q8Weight                         # [4096, 32768]
+    fc: Q4Weight                         # [4096, 32768]
     enc_output_norm: torch.Tensor        # F32 [4096]
     output_norm: torch.Tensor            # F32 [4096]
-    context_kv_packed: Q8Weight          # [6 * 2 * 1024, 4096] = [12288, 4096]
+    context_kv_packed: Q4Weight          # [6 * 2 * 1024, 4096] = [12288, 4096]
     context_k_norms: torch.Tensor        # F32 [6, 128]
     layers: tuple[DFlashLayerWeights, ...]
-    selector_hidden: Q8Weight            # [256, 4096]
-    selector_predecessor: Q8Weight       # [248320, 256]
-    selector_successor: Q8Weight         # [248320, 256]
+    selector_hidden: Q4Weight            # [256, 4096]
+    selector_predecessor: Q4Weight       # [248320, 256]
+    selector_successor: Q4Weight         # [248320, 256]
     allocated_bytes: int
 
 
@@ -154,6 +131,7 @@ class Bonsai9BWeights:
         load_dflash: bool = False,
         mmproj_path: str | Path | None = None,
         dflash_path: str | Path | None = None,
+        vision_stream: torch.cuda.Stream | None = None,
     ) -> Bonsai9BWeights:
         config = Bonsai9BConfig.load(
             snapshot,
@@ -315,7 +293,19 @@ class Bonsai9BWeights:
                     )
                     alpha_w = r.read_tensor(p + "ssm_alpha.weight").to(torch.bfloat16)
                     beta_w = r.read_tensor(p + "ssm_beta.weight").to(torch.bfloat16)
-                    ssm_alpha_beta = move_persistent(torch.cat((alpha_w, beta_w), dim=0).contiguous())
+                    ab_bf16 = torch.cat((alpha_w, beta_w), dim=0).to(device=device)
+                    ab_n, ab_k = ab_bf16.shape
+                    ab_g = ab_bf16.float().view(ab_n, ab_k // 128, 128)
+                    ab_d = (ab_g.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(1e-8).to(torch.float16)
+                    ab_q = torch.clamp(torch.round(ab_g / ab_d.float()), -127.0, 127.0).to(torch.int8).view(ab_n, ab_k).contiguous()
+                    ssm_alpha_beta = Q8G128Weight(
+                        name=p + "ssm_alpha_beta_q8",
+                        qs=move_persistent(ab_q),
+                        scales=move_persistent(ab_d.squeeze(-1).contiguous()),
+                        out_features=ab_n,
+                        in_features=ab_k,
+                    )
+                    del alpha_w, beta_w, ab_bf16, ab_g, ab_d, ab_q
                     ssm_a = move_persistent(r.read_tensor(p + "ssm_a").float())
                     ssm_dt_bias = move_persistent(r.read_tensor(p + "ssm_dt.bias").float())
                     ssm_conv1d = move_persistent(r.read_tensor(p + "ssm_conv1d.weight").float())
@@ -338,10 +328,20 @@ class Bonsai9BWeights:
                         )
                     )
 
+        torch.cuda.empty_cache()
+        storage = active_core_storage()
+        if storage is not None:
+            storage.seal_low_window()
+
         vision_weights = None
         if load_vision:
             assert config.vision is not None
-            vision_weights = _load_vision_weights(config.vision, device)
+            if vision_stream is not None:
+                with torch.cuda.stream(vision_stream):
+                    vision_weights = load_vision_weights_q2q4_gptq(config.vision, device)
+                vision_stream.synchronize()
+            else:
+                vision_weights = load_vision_weights_q2q4_gptq(config.vision, device)
             total_bytes += vision_weights.allocated_bytes
 
         dflash_weights = None
@@ -371,26 +371,26 @@ def _read_raw_u8(r: GGUFReader, name: str) -> torch.Tensor:
     return torch.from_numpy(arr)
 
 
-def _load_q8_weight(r: GGUFReader, name: str, device: torch.device) -> tuple[Q8Weight, int]:
+def _load_q4_weight(r: GGUFReader, name: str, device: torch.device) -> tuple[Q4Weight, int]:
     info = r.tensors[name]
     if info.ggml_type != GGML_TYPE_Q8_0:
         raise ValueError(f"Expected Q8_0 for {name}, got ggml_type={info.ggml_type}")
     out_f, in_f = int(info.shape[0]), int(info.shape[1])
     raw = _read_raw_u8(r, name).to(device=device)
-    qs, scales = repack_q8_0_persistent(raw, out_f, in_f)
+    qs, scales = quantize_q4_0_from_q8_0_persistent(raw, out_f, in_f)
     del raw
     nbytes = qs.nbytes + scales.nbytes
-    return Q8Weight(name=name, qs=qs, scales=scales, out_features=out_f, in_features=in_f), nbytes
+    return Q4Weight(name=name, qs=qs, scales=scales, out_features=out_f, in_features=in_f), nbytes
 
 
-def _load_q8_packed(
+def _load_q4_packed(
     r: GGUFReader,
     names: tuple[str, ...],
     packed_name: str,
     device: torch.device,
     *,
     interleave: bool = False,
-) -> tuple[Q8Weight, int]:
+) -> tuple[Q4Weight, int]:
     raw_parts = []
     out_dims = []
     in_f = None
@@ -418,97 +418,16 @@ def _load_q8_packed(
         raw_cat = torch.cat(raw_parts, dim=0).to(device=device)
         total_out = sum(out_dims)
     del raw_parts
-    qs, scales = repack_q8_0_persistent(raw_cat, total_out, in_f)
+    qs, scales = quantize_q4_0_from_q8_0_persistent(raw_cat, total_out, in_f)
     del raw_cat
     nbytes = qs.nbytes + scales.nbytes
-    return Q8Weight(
+    return Q4Weight(
         name=packed_name,
         qs=qs,
         scales=scales,
         out_features=out_dims[0] if interleave else total_out,
         in_features=in_f,
     ), nbytes
-
-
-def _load_vision_weights(cfg, device: torch.device) -> Bonsai9BVisionWeights:
-    alloc = 0
-
-    def move(t: torch.Tensor) -> torch.Tensor:
-        nonlocal alloc
-        out = persistent_copy(t.to(device=device))
-        alloc += out.nbytes
-        return out
-
-    with GGUFReader(cfg.mmproj_path) as r:
-        # Stack v.patch_embd.weight (1152, 3, 16, 16) and .1 (1152, 3, 16, 16) along temporal axis
-        # -> (1152, 3, 2, 16, 16) -> (1152, 1536) matching Helios QWEN_IMAGE_LAYOUT [C=3, T=2, H=16, W=16].
-        pw0 = r.read_tensor("v.patch_embd.weight").float()
-        pw1 = r.read_tensor("v.patch_embd.weight.1").float()
-        patch_w = torch.stack((pw0, pw1), dim=2).reshape(cfg.hidden_size, -1).to(torch.bfloat16).contiguous()
-        patch_embd_weight = move(patch_w)
-        patch_embd_bias = move(r.read_tensor("v.patch_embd.bias").to(torch.bfloat16))
-        position_embd_weight = move(r.read_tensor("v.position_embd.weight").to(torch.bfloat16))
-
-        blocks: list[VisionBlockWeights] = []
-        for i in range(cfg.depth):
-            p = f"v.blk.{i}."
-            ln1_w = move(r.read_tensor(p + "ln1.weight").float())
-            ln1_b = move(r.read_tensor(p + "ln1.bias").float())
-            ln2_w = move(r.read_tensor(p + "ln2.weight").float())
-            ln2_b = move(r.read_tensor(p + "ln2.bias").float())
-            qkv_w, nb = _load_q8_weight(r, p + "attn_qkv.weight", device)
-            alloc += nb
-            qkv_b = move(r.read_tensor(p + "attn_qkv.bias").to(torch.bfloat16))
-            out_w, nb = _load_q8_weight(r, p + "attn_out.weight", device)
-            alloc += nb
-            out_b = move(r.read_tensor(p + "attn_out.bias").to(torch.bfloat16))
-            up_w, nb = _load_q8_weight(r, p + "ffn_up.weight", device)
-            alloc += nb
-            up_b = move(r.read_tensor(p + "ffn_up.bias").to(torch.bfloat16))
-            down_info = r.tensors[p + "ffn_down.weight"]
-            if down_info.ggml_type not in (GGML_TYPE_F16, GGML_TYPE_F32):
-                raise ValueError(f"Expected F16/F32 for {p}ffn_down.weight, got {down_info.ggml_type}")
-            down_w = move(r.read_tensor(p + "ffn_down.weight").to(torch.bfloat16).contiguous())
-            down_b = move(r.read_tensor(p + "ffn_down.bias").to(torch.bfloat16))
-            blocks.append(
-                VisionBlockWeights(
-                    ln1_weight=ln1_w,
-                    ln1_bias=ln1_b,
-                    ln2_weight=ln2_w,
-                    ln2_bias=ln2_b,
-                    attn_qkv=qkv_w,
-                    attn_qkv_bias=qkv_b,
-                    attn_out=out_w,
-                    attn_out_bias=out_b,
-                    ffn_up=up_w,
-                    ffn_up_bias=up_b,
-                    ffn_down_weight=down_w,
-                    ffn_down_bias=down_b,
-                )
-            )
-
-        post_ln_weight = move(r.read_tensor("v.post_ln.weight").float())
-        post_ln_bias = move(r.read_tensor("v.post_ln.bias").float())
-        mm_0, nb = _load_q8_weight(r, "mm.0.weight", device)
-        alloc += nb
-        mm_0_bias = move(r.read_tensor("mm.0.bias").to(torch.bfloat16))
-        mm_2, nb = _load_q8_weight(r, "mm.2.weight", device)
-        alloc += nb
-        mm_2_bias = move(r.read_tensor("mm.2.bias").to(torch.bfloat16))
-
-    return Bonsai9BVisionWeights(
-        patch_embd_weight=patch_embd_weight,
-        patch_embd_bias=patch_embd_bias,
-        position_embd_weight=position_embd_weight,
-        blocks=tuple(blocks),
-        post_ln_weight=post_ln_weight,
-        post_ln_bias=post_ln_bias,
-        mm_0=mm_0,
-        mm_0_bias=mm_0_bias,
-        mm_2=mm_2,
-        mm_2_bias=mm_2_bias,
-        allocated_bytes=alloc,
-    )
 
 
 def _load_dflash_weights(cfg, device: torch.device) -> Bonsai9BDFlashWeights:
@@ -521,7 +440,7 @@ def _load_dflash_weights(cfg, device: torch.device) -> Bonsai9BDFlashWeights:
         return out
 
     with GGUFReader(cfg.dflash_path) as r:
-        fc, nb = _load_q8_weight(r, "fc.weight", device)
+        fc, nb = _load_q4_weight(r, "fc.weight", device)
         alloc += nb
         enc_output_norm = move(r.read_tensor("enc.output_norm.weight").float())
         output_norm = move(r.read_tensor("output_norm.weight").float())
@@ -531,7 +450,7 @@ def _load_dflash_weights(cfg, device: torch.device) -> Bonsai9BDFlashWeights:
             for i in range(cfg.num_layers)
             for kv in ("k", "v")
         )
-        context_kv_packed, nb = _load_q8_packed(r, ctx_names, "dflash.context_kv_packed", device)
+        context_kv_packed, nb = _load_q4_packed(r, ctx_names, "dflash.context_kv_packed", device)
         alloc += nb
 
         k_norms_list = []
@@ -539,10 +458,10 @@ def _load_dflash_weights(cfg, device: torch.device) -> Bonsai9BDFlashWeights:
         for i in range(cfg.num_layers):
             p = f"blk.{i}."
             attn_norm = move(r.read_tensor(p + "attn_norm.weight").float())
-            attn_conv_proj, nb = _load_q8_weight(r, p + "attn_conv_proj.weight", device)
+            attn_conv_proj, nb = _load_q4_weight(r, p + "attn_conv_proj.weight", device)
             alloc += nb
             attn_conv_base = move(r.read_tensor(p + "attn_conv_base").to(torch.bfloat16).contiguous())
-            attn_qkv, nb = _load_q8_packed(
+            attn_qkv, nb = _load_q4_packed(
                 r,
                 (p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"),
                 p + "attn_qkv_packed",
@@ -553,13 +472,13 @@ def _load_dflash_weights(cfg, device: torch.device) -> Bonsai9BDFlashWeights:
             k_norm_cpu = r.read_tensor(p + "attn_k_norm.weight").float()
             k_norms_list.append(k_norm_cpu)
             k_norm = move(k_norm_cpu)
-            attn_out, nb = _load_q8_weight(r, p + "attn_output.weight", device)
+            attn_out, nb = _load_q4_weight(r, p + "attn_output.weight", device)
             alloc += nb
             ffn_norm = move(r.read_tensor(p + "ffn_norm.weight").float())
-            ffn_conv_proj, nb = _load_q8_weight(r, p + "ffn_conv_proj.weight", device)
+            ffn_conv_proj, nb = _load_q4_weight(r, p + "ffn_conv_proj.weight", device)
             alloc += nb
             ffn_conv_base = move(r.read_tensor(p + "ffn_conv_base").to(torch.bfloat16).contiguous())
-            ffn_up_gate, nb = _load_q8_packed(
+            ffn_up_gate, nb = _load_q4_packed(
                 r,
                 (p + "ffn_up.weight", p + "ffn_gate.weight"),
                 p + "ffn_up_gate",
@@ -567,7 +486,7 @@ def _load_dflash_weights(cfg, device: torch.device) -> Bonsai9BDFlashWeights:
                 interleave=True,
             )
             alloc += nb
-            ffn_down, nb = _load_q8_weight(r, p + "ffn_down.weight", device)
+            ffn_down, nb = _load_q4_weight(r, p + "ffn_down.weight", device)
             alloc += nb
             layers.append(
                 DFlashLayerWeights(
@@ -588,12 +507,17 @@ def _load_dflash_weights(cfg, device: torch.device) -> Bonsai9BDFlashWeights:
             )
 
         context_k_norms = move(torch.stack(k_norms_list, dim=0).contiguous())
-        sel_hidden, nb = _load_q8_weight(r, "selector_hidden.weight", device)
+        sel_hidden, nb = _load_q4_weight(r, "selector_hidden.weight", device)
         alloc += nb
-        sel_pred, nb = _load_q8_weight(r, "selector_predecessor.weight", device)
+        sel_pred, nb = _load_q4_weight(r, "selector_predecessor.weight", device)
         alloc += nb
-        sel_succ, nb = _load_q8_weight(r, "selector_successor.weight", device)
+        sel_succ, nb = _load_q4_weight(r, "selector_successor.weight", device)
         alloc += nb
+
+    torch.cuda.empty_cache()
+    storage = active_core_storage()
+    if storage is not None:
+        storage.seal_low_window()
 
     return Bonsai9BDFlashWeights(
         fc=fc,

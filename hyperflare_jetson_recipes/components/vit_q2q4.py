@@ -23,7 +23,7 @@ def _vit_q2q4_ext():
     return load_cpp_extension(
         name="hyperflare_vit_q2q4_cuda",
         sources=[str(src)],
-        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++17"],
+        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++20"],
         verbose=False,
     )
 
@@ -220,6 +220,10 @@ def quantize_q2_k16_gptq_persistent(
     qs = persistent_empty((total_g16,), torch.int32, device)
     sc_m = persistent_empty((total_g16,), torch.uint8, device)
     sb_scales = persistent_empty((N * n_sb * 2,), torch.float16, device)
+    cur = torch.cuda.current_stream(device)
+    default = torch.cuda.default_stream(device)
+    if cur != default:
+        cur.wait_stream(default)
     sb_scales.copy_(sb_all.reshape(-1))
     _vit_q2q4_ext().pack_q2_k16(
         q_all.contiguous(),
@@ -286,6 +290,10 @@ def quantize_q4_a64_gptq_persistent(
 
     qs = persistent_empty((N * n_b64 * 8,), torch.int32, device)
     dm = persistent_empty((N * n_b64 * 2,), torch.float16, device)
+    cur = torch.cuda.current_stream(device)
+    default = torch.cuda.default_stream(device)
+    if cur != default:
+        cur.wait_stream(default)
     dm.copy_(dm_all.reshape(-1))
     _vit_q2q4_ext().pack_q4_a64(q_all.contiguous(), qs)
     del W, Hinv_U, h_diag, q_all, dm_all
@@ -338,7 +346,7 @@ class Q2K16Linear:
         # Cap w_bf16 <= 9.5 MiB so all 108 ViT block projections stay single-shot (1 dequant + 1 mm)
         # while fitting (w_bf16 9.46 MiB + mlp_half 8.41 MiB = 17.87 MiB) inside one 20 MiB graph_pool slab.
         max_elems = min(self.workspace.max_dequant_elems, 5_000_000)
-        chunk_rows = max(1, max_elems // K)
+        chunk_rows = max(64, (max_elems // K) & ~63)
         if chunk_rows >= N:
             w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
             op_q2_k16_dequant_bf16(w.qs, w.sc_m, w.sb_scales, w_bf16, n_sb)
@@ -412,7 +420,7 @@ class Q4A64Linear:
         w = self.weight
         N, K, n_b64 = w.out_features, w.in_features, w.n_b64
         max_elems = min(self.workspace.max_dequant_elems, 5_000_000)
-        chunk_rows = max(1, max_elems // K)
+        chunk_rows = max(64, (max_elems // K) & ~63)
         if chunk_rows >= N:
             w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
             op_q4_a64_dequant_bf16(w.qs, w.dm, w_bf16, n_b64)

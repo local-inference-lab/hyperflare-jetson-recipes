@@ -45,7 +45,7 @@ def _fa2_sm87_ext():
             str(csrc_dir / "fa2_sm87_ragged.cu"),
         ],
         extra_include_paths=[str(csrc_dir)],
-        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++17"],
+        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++20"],
         verbose=False,
     )
 
@@ -178,7 +178,7 @@ def _fa2_sm87_paged_plan_kernel(
                 row_cursor += 1
                 tl.store(merge_indptr_ptr + row_cursor, o_cursor)
         else:
-            o_cursor += q_len if has_work else 0
+            o_cursor += q_len
         tl.store(o_indptr_ptr + b + 1, o_cursor)
 
     if SPLIT_KV:
@@ -415,6 +415,29 @@ def op_fused_qk_norm_rope_kv_write_packed_k4v8(
     _fa2_sm87_ext().fused_qk_norm_rope_kv_write_packed_k4v8(
         qkv_all, q_norm_w, k_norm_w, cos_buf, sin_buf, slots, q_out, gate_out, kv_cache_u8,
         layer_idx, num_layers, page_size, num_heads, num_kv_heads, eps, use_e2m1,
+    )
+
+
+@torch.library.custom_op(
+    "bonsai::fused_dflash_context_kv_write_packed_k4v8",
+    mutates_args=("kv_cache_u8",),
+)
+def op_fused_dflash_context_kv_write_packed_k4v8(
+    kv_all: torch.Tensor,
+    k_norm_all: torch.Tensor,
+    cos_buf: torch.Tensor,
+    sin_buf: torch.Tensor,
+    slots: torch.Tensor,
+    kv_cache_u8: torch.Tensor,
+    num_layers: int,
+    num_kv_heads: int,
+    page_size: int,
+    eps: float,
+    use_e2m1: bool = False,
+) -> None:
+    _fa2_sm87_ext().fused_dflash_context_kv_write_packed_k4v8(
+        kv_all, k_norm_all, cos_buf, sin_buf, slots, kv_cache_u8,
+        num_layers, num_kv_heads, page_size, eps, use_e2m1,
     )
 
 

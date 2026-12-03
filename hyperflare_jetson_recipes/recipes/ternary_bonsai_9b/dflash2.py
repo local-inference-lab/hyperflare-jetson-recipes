@@ -14,10 +14,11 @@ from ignition.components.state import save_hidden
 from ignition.preparation.persistent import persistent_copy
 
 from hyperflare_jetson_recipes.components.candidate_selector_sm87 import Q8CandidateSelector
-from hyperflare_jetson_recipes.components.draft_sampling import PreparedDraftDistribution
-from hyperflare_jetson_recipes.components.flashinfer_attention import (
-    FlashInferFA2Workspace,
-    FlashInferPagedAttention,
+from hyperflare_jetson_recipes.components.draft_sampling import DRAFT_CANDIDATES, PreparedDraftDistribution
+from hyperflare_jetson_recipes.components.fa2_sm87 import (
+    FA2SM87PagedAttention,
+    FA2SM87Workspace,
+    op_fused_dflash_context_kv_write_packed_k4v8,
 )
 from hyperflare_jetson_recipes.components.gated_delta_sm87 import (
     GDNSpecRecords,
@@ -26,9 +27,9 @@ from hyperflare_jetson_recipes.components.gated_delta_sm87 import (
 from hyperflare_jetson_recipes.components.grouped_convolution_sm87 import Q8GroupedConvolution
 from hyperflare_jetson_recipes.components.pq2_q8_linear import (
     PQ2Linear,
-    Q8Linear,
-    Q8SwiGLU,
-    op_fused_dflash_context_kv_write_packed_fp8,
+    Q4Linear,
+    Q4SwiGLU,
+    op_fused_dflash_block_attn_merge_bf16,
     op_fused_dflash_qkv_norm_rope_bf16,
     pq2_embedding,
 )
@@ -87,14 +88,14 @@ class PreparedDFlash2Context:
         self.inv_freq = persistent_copy(inv_freq)
         self.mscale = float(mscale)
 
-        self.fc = Q8Linear(
+        self.fc = Q4Linear(
             self.df_weights.fc.qs,
             self.df_weights.fc.scales,
             self.df_weights.fc.out_features,
             self.df_weights.fc.in_features,
             workspace=ptq1_ws,
         )
-        self.context_kv = Q8Linear(
+        self.context_kv = Q4Linear(
             self.df_weights.context_kv_packed.qs,
             self.df_weights.context_kv_packed.scales,
             self.df_weights.context_kv_packed.out_features,
@@ -136,7 +137,7 @@ class PreparedDFlash2Context:
             df_cfg.rms_norm_eps,
         )
         kv_all = self.context_kv(proj_norm)
-        op_fused_dflash_context_kv_write_packed_fp8(
+        op_fused_dflash_context_kv_write_packed_k4v8(
             kv_all,
             df.context_k_norms,
             cos_buf,
@@ -147,6 +148,7 @@ class PreparedDFlash2Context:
             df_cfg.num_kv_heads,
             PAGE_TOKENS,
             float(df_cfg.rms_norm_eps),
+            False,
         )
 
 
@@ -163,7 +165,7 @@ class PreparedDFlash2Draft:
         block_size: int,
         max_pages: int,
         ptq1_ws: PTQ1Workspace,
-        fi_ws: FlashInferFA2Workspace,
+        fi_ws: FA2SM87Workspace,
         device: torch.device,
     ):
         if weights.dflash is None or weights.config.dflash is None:
@@ -193,14 +195,13 @@ class PreparedDFlash2Draft:
         self.inv_freq = persistent_copy(inv_freq)
         self.mscale = float(mscale)
 
-        # Split non-causal attention against committed draft_kv:
-        # FlashInfer masks k < kv_len - q_len + q_i - window_left.
+        # Split non-causal attention against committed K4V8 draft_kv:
+        # FA2SM87 masks k < kv_len - q_len + q_i - window_left.
         # Setting window_left = (sliding_window - 1) - block_size gives exact k >= before + q_i - (sliding_window - 1).
-        sample_k, sample_v = pool.draft_attention(0, self.config)
         self.has_swa = any(df_cfg.sliding_window_pattern)
         self.has_full = any(not is_swa for is_swa in df_cfg.sliding_window_pattern)
         self.attn_swa = (
-            FlashInferPagedAttention(
+            FA2SM87PagedAttention(
                 num_qo_heads=df_cfg.num_heads,
                 num_kv_heads=df_cfg.num_kv_heads,
                 head_dim_qk=df_cfg.head_dim,
@@ -209,10 +210,7 @@ class PreparedDFlash2Draft:
                 max_tokens=self.tokens,
                 batch_size=batch,
                 max_pages=max_pages,
-                q_dtype=torch.bfloat16,
-                kv_dtype=torch.float8_e4m3fn,
-                k_cache_sample=sample_k,
-                v_cache_sample=sample_v,
+                kv_mode="k4v8_int4",
                 workspace=fi_ws,
                 causal=False,
                 window_left=max(0, df_cfg.sliding_window - 1 - block_size),
@@ -222,7 +220,7 @@ class PreparedDFlash2Draft:
             else None
         )
         self.attn_full = (
-            FlashInferPagedAttention(
+            FA2SM87PagedAttention(
                 num_qo_heads=df_cfg.num_heads,
                 num_kv_heads=df_cfg.num_kv_heads,
                 head_dim_qk=df_cfg.head_dim,
@@ -231,10 +229,7 @@ class PreparedDFlash2Draft:
                 max_tokens=self.tokens,
                 batch_size=batch,
                 max_pages=max_pages,
-                q_dtype=torch.bfloat16,
-                kv_dtype=torch.float8_e4m3fn,
-                k_cache_sample=sample_k,
-                v_cache_sample=sample_v,
+                kv_mode="k4v8_int4",
                 workspace=fi_ws,
                 causal=False,
                 window_left=-1,
@@ -252,7 +247,7 @@ class PreparedDFlash2Draft:
                     "w": lw,
                     "is_swa": is_swa,
                     "attn_conv": Q8GroupedConvolution(
-                        Q8Linear(
+                        Q4Linear(
                             lw.attn_conv_proj.qs,
                             lw.attn_conv_proj.scales,
                             lw.attn_conv_proj.out_features,
@@ -263,14 +258,14 @@ class PreparedDFlash2Draft:
                         block_size=block_size,
                         group_size=df_cfg.conv_group_size,
                     ),
-                    "qkv": Q8Linear(
+                    "qkv": Q4Linear(
                         lw.attn_qkv_packed.qs,
                         lw.attn_qkv_packed.scales,
                         lw.attn_qkv_packed.out_features,
                         lw.attn_qkv_packed.in_features,
                         workspace=ptq1_ws,
                     ),
-                    "o_proj": Q8Linear(
+                    "o_proj": Q4Linear(
                         lw.attn_output.qs,
                         lw.attn_output.scales,
                         lw.attn_output.out_features,
@@ -278,7 +273,7 @@ class PreparedDFlash2Draft:
                         workspace=ptq1_ws,
                     ),
                     "ffn_conv": Q8GroupedConvolution(
-                        Q8Linear(
+                        Q4Linear(
                             lw.ffn_conv_proj.qs,
                             lw.ffn_conv_proj.scales,
                             lw.ffn_conv_proj.out_features,
@@ -289,14 +284,14 @@ class PreparedDFlash2Draft:
                         block_size=block_size,
                         group_size=df_cfg.conv_group_size,
                     ),
-                    "ffn_swiglu": Q8SwiGLU(
+                    "ffn_swiglu": Q4SwiGLU(
                         lw.ffn_up_gate.qs,
                         lw.ffn_up_gate.scales,
                         lw.ffn_up_gate.out_features,
                         lw.ffn_up_gate.in_features,
                         workspace=ptq1_ws,
                     ),
-                    "ffn_down": Q8Linear(
+                    "ffn_down": Q4Linear(
                         lw.ffn_down.qs,
                         lw.ffn_down.scales,
                         lw.ffn_down.out_features,
@@ -317,7 +312,7 @@ class PreparedDFlash2Draft:
         )
 
         self.selector = Q8CandidateSelector(
-            Q8Linear(
+            Q4Linear(
                 self.df_weights.selector_hidden.qs,
                 self.df_weights.selector_hidden.scales,
                 self.df_weights.selector_hidden.out_features,
@@ -331,6 +326,7 @@ class PreparedDFlash2Draft:
             vocab_size=self.config.vocabulary,
             rank=df_cfg.selector_rank,
             top_k=df_cfg.selector_top_k,
+            quant_mode="q4_0",
         )
 
     def __call__(self, metadata: Metadata) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -345,10 +341,7 @@ class PreparedDFlash2Draft:
         H_Q = df_cfg.num_heads
         H_KV = df_cfg.num_kv_heads
         HD = df_cfg.head_dim
-        rep = H_Q // H_KV
         eps = df_cfg.rms_norm_eps
-        inv_sqrt_hd = 1.0 / math.sqrt(HD)
-        ln2 = math.log(2.0)
 
         emb_signs = w.hadamard_signs.get(cfg.hidden) if w.token_embd_inverse_hadamard else None
         hidden = pq2_embedding(
@@ -368,7 +361,6 @@ class PreparedDFlash2Draft:
 
         active_b = metadata.lengths > 0
         ctx_seqlens = torch.where(active_b, metadata.starts.clamp_min(0).int(), 0)
-        has_ctx = (ctx_seqlens[metadata.requests] > 0)[:, None]  # [T, 1] bool
         draft_kv_u8 = self.pool.pages["draft_kv"]
 
         # Track which wrapper currently owns the shared FlashInfer int_buf plan.
@@ -402,21 +394,12 @@ class PreparedDFlash2Draft:
                 metadata.page_table, ctx_seqlens, metadata.query_start_loc,
                 o_ctx, lse_ctx_log2, already_planned=True,
             )
-            lse_ctx = torch.where(has_ctx, lse_ctx_log2 * ln2, -float("inf"))
-            o_ctx_f = torch.where(has_ctx[:, :, None], o_ctx.float(), 0.0)
 
-            # 2) Ephemeral draft block non-causal self-attention ([B, block, H_Q, HD]).
-            q_b = q.view(B, blk, H_Q, HD).float()
-            k_b = k_blk.view(B, blk, H_KV, HD).float().repeat_interleave(rep, dim=2)
-            v_b = v_blk.view(B, blk, H_KV, HD).float().repeat_interleave(rep, dim=2)
-            scores_b = torch.einsum("bqhd,bkhd->bhqk", q_b, k_b) * inv_sqrt_hd
-            lse_blk = torch.logsumexp(scores_b, dim=-1).permute(0, 2, 1).reshape(T, H_Q)
-            probs_b = torch.softmax(scores_b, dim=-1)
-            o_blk = torch.einsum("bhqk,bkhd->bqhd", probs_b, v_b).reshape(T, H_Q, HD)
-
-            # 3) Exact online softmax LSE merge.
-            w_ctx = torch.where(has_ctx, torch.sigmoid(lse_ctx - lse_blk), 0.0).unsqueeze(-1)
-            attended = (o_ctx_f * w_ctx + o_blk * (1.0 - w_ctx)).to(torch.bfloat16)
+            # 2+3) Fused ephemeral draft block self-attention + exact online-softmax LSE merge.
+            attended = torch.empty((T, H_Q, HD), dtype=torch.bfloat16, device=self.device)
+            op_fused_dflash_block_attn_merge_bf16(
+                q, k_blk, v_blk, o_ctx, lse_ctx_log2, ctx_seqlens, attended, blk,
+            )
 
             attn_out = ops["o_proj"](attended.reshape(T, H_Q * HD))
             hidden = hidden + ops["attn_conv"].finish(attn_out, attn_coeff)
@@ -476,7 +459,7 @@ class PreparedDFlash2Round:
         width: int,
         max_pages: int,
         ptq1_ws: PTQ1Workspace,
-        fi_ws: FlashInferFA2Workspace,
+        fi_ws: FA2SM87Workspace,
         gdn_layers: tuple[int, ...],
         rng: SpeculativeRngState,
         draft_generation: torch.Tensor,
@@ -546,9 +529,10 @@ class PreparedDFlash2Round:
 
         self.sampling_layouts = {
             "target": PreparedSpeculativeDistributions.scratch_layout(batch, width, cfg.vocabulary),
-            "verify": PreparedStochasticVerification.scratch_layout(batch, width, cfg.vocabulary),
+            "verify": PreparedStochasticVerification.scratch_layout(batch, width, cfg.vocabulary, inplace_probs=True),
         }
-        scratch = self._sampling_scratch(device)
+        target_scratch = self._role_scratch("target", device)
+        verify_scratch = self._role_scratch("verify", device)
         args = (requests, inputs.row_slot_ids[:batch], inputs.row_generations[:batch], inputs.live_rows)
         drafts_ex = torch.zeros((batch, width - 1), dtype=torch.int64, device=device)
         target_logits_ex = torch.zeros((batch, width, cfg.vocabulary), dtype=torch.bfloat16, device=device)
@@ -558,7 +542,7 @@ class PreparedDFlash2Round:
             *args,
             drafts_ex,
             token_limits=inputs.query_lengths[:batch],
-            workspace=scratch["target"],
+            workspace=target_scratch,
         )
         self.target_dist.prepare()
 
@@ -574,6 +558,8 @@ class PreparedDFlash2Round:
             samp_ex = torch.zeros((batch,), dtype=torch.int64, device=device)
             sl_scores_ex = torch.zeros((batch, df_cfg.selector_top_k), dtype=torch.float32, device=device)
             sl_ids_ex = torch.zeros((batch, df_cfg.selector_top_k), dtype=torch.int64, device=device)
+            supp_ids_ex = torch.zeros((batch, DRAFT_CANDIDATES), dtype=torch.int64, device=device)
+            supp_probs_ex = torch.zeros((batch, DRAFT_CANDIDATES), dtype=torch.float32, device=device)
             self.proposals = tuple(
                 PreparedDraftDistribution(
                     draft_logits_ex,
@@ -589,6 +575,7 @@ class PreparedDFlash2Round:
             )
             for prop in self.proposals:
                 prop.bind_shortlist_scores(sl_scores_ex, sl_ids_ex)
+                prop.proposal.bind_support(supp_ids_ex, supp_probs_ex, write_dense=False)
                 prop.prepare()
 
         probs_ex = torch.zeros((batch, width - 1, cfg.vocabulary), dtype=torch.float32, device=device)
@@ -602,7 +589,8 @@ class PreparedDFlash2Round:
             draft_valid=valid_ex,
             target_valid=self.target_dist.valid,
             token_limits=inputs.query_lengths[:batch],
-            workspace=scratch["verify"],
+            workspace=verify_scratch,
+            inplace_probs=True,
         )
         self.verify.prepare()
 
@@ -630,10 +618,10 @@ class PreparedDFlash2Round:
         self.verify.functional(session=session)
         self.commit.functional(session=session)
 
-    def _sampling_scratch(self, device: torch.device):
+    def _role_scratch(self, role: str, device: torch.device):
         return {
-            role: {name: torch.empty(shape, dtype=dtype, device=device) for name, (shape, dtype) in layout.items()}
-            for role, layout in self.sampling_layouts.items()
+            name: torch.empty(shape, dtype=dtype, device=device)
+            for name, (shape, dtype) in self.sampling_layouts[role].items()
         }
 
     def __call__(self):
@@ -686,7 +674,8 @@ class PreparedDFlash2Round:
         base_offset = torch.where(self.draft_generation[safe] == req.generation[safe], self.draft_offset[safe], 0)
         seed = req.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
-        probabilities = torch.zeros((b, w - 1, cfg.vocabulary), dtype=torch.float32, device=device)
+        draft_support_ids = torch.zeros((b, w - 1, DRAFT_CANDIDATES), dtype=torch.int64, device=device)
+        draft_support_probs = torch.zeros((b, w - 1, DRAFT_CANDIDATES), dtype=torch.float32, device=device)
         valid_draft = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
         sampled = torch.zeros_like(before)
 
@@ -712,11 +701,13 @@ class PreparedDFlash2Round:
                 name: torch.empty(shape, dtype=dtype, device=device)
                 for name, (shape, dtype) in self.proposals[0].layout.items()
             }
+            prop_scratch["support_ids"] = torch.empty((b, DRAFT_CANDIDATES), dtype=torch.int64, device=device)
+            prop_scratch["support_probabilities"] = torch.empty((b, DRAFT_CANDIDATES), dtype=torch.float32, device=device)
             for i, proposal in enumerate(self.proposals):
                 shortlist_scores = self.draft.selector.score_shortlist(
                     markov_token, i, selector_features, unary, shortlist_ids,
                 )
-                prop_probs = proposal.run(
+                proposal.run(
                     prop_scratch,
                     None,
                     shortlist_scores=shortlist_scores,
@@ -727,9 +718,11 @@ class PreparedDFlash2Round:
                     sampled=sampled,
                 )
                 drafts[:, i].copy_(sampled)
-                probabilities[:, i].copy_(prop_probs[:, 0])
+                draft_support_ids[:, i].copy_(prop_scratch["support_ids"])
+                draft_support_probs[:, i].copy_(prop_scratch["support_probabilities"])
                 valid_draft[:, i].copy_(prop_scratch["valid"][:, 0] & active & (i < limits - 1))
                 markov_token = sampled.clone()
+            del prop_scratch, unary, shortlist_ids, selector_features
 
             match = active[None, :] & (slots[None, :] == slot_ids[:, None])
             matched = match.any(1)
@@ -763,18 +756,30 @@ class PreparedDFlash2Round:
         sample_hidden, logits, auxiliary = self.target_decoder(
             target_meta, spec_records=spec_records, return_auxiliary=True,
         )
-        scratch = self._sampling_scratch(device)
+        target_scratch = self._role_scratch("target", device)
         logits_bw = logits.view(b, w, cfg.vocabulary)
-        self.target_dist.run(scratch["target"], logits_bw, candidates=drafts)
+        self.target_dist.run(target_scratch, logits_bw, candidates=drafts)
+        target_probs = target_scratch.pop("probabilities")
+        target_valid = target_scratch.pop("valid")
+        del target_scratch
+
+        probabilities = torch.zeros((b, w - 1, cfg.vocabulary), dtype=torch.float32, device=device)
+        if w > 1:
+            probabilities.scatter_(2, draft_support_ids, draft_support_probs)
+        del draft_support_ids, draft_support_probs
+
+        verify_scratch = self._role_scratch("verify", device)
         acceptance = self.verify.run(
-            scratch["verify"],
+            verify_scratch,
             probabilities,
-            scratch["target"]["probabilities"],
-            scratch["target"]["valid"],
+            target_probs,
+            target_valid,
             drafts=drafts,
             draft_valid=valid_draft,
         )
+        del probabilities, target_probs, target_valid, verify_scratch
         committed = self.commit(logits_bw, acceptance=acceptance, inputs=candidates)
+        del logits_bw, logits
 
         if spec_records is not None:
             gdn_commit_all(

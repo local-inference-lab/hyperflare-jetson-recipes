@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""PTQ2 (aligned 2-bit ternary) + FWHT-1024 + fused RMSNorm kernels harvested from PrismML."""
+"""Native packed PTQ1_0 (1.75 bpp, 28 B / 128) + FWHT-1024 + fused RMSNorm kernels."""
 
 from __future__ import annotations
 
@@ -432,7 +432,7 @@ class Q4Linear:
                 op_q4_0_mmvq_bf16(self.qs, self.scales, q8, out, K)
             return out
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // K)
+        chunk_rows = max(64, (max_elems // K) & ~63)
         if chunk_rows >= N:
             w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
             op_q4_0_dequant_bf16(self.qs, self.scales, w_bf16)
@@ -478,7 +478,7 @@ class Q4SwiGLU:
             op_q4_0_mmvq_swiglu_bf16(self.up_qs, self.up_scales, self.gate_qs, self.gate_scales, q8, out, K)
             return out
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // K)
+        chunk_rows = max(64, (max_elems // K) & ~63)
         bpr32 = K // 32
         w_bf16 = torch.empty((min(chunk_rows, N), K), dtype=torch.bfloat16, device=x.device)
         chunks = []
@@ -557,7 +557,7 @@ class PTQ1Linear:
                 src = rot
 
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // K)
+        chunk_rows = max(64, (max_elems // K) & ~63)
         if chunk_rows >= N:
             w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
             op_ptq1_0_dequant_bf16(self.data, w_bf16)
@@ -624,7 +624,7 @@ class PTQ1SwiGLU:
             else:
                 src = x
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // (2 * K))
+        chunk_rows = max(32, (max_elems // (2 * K)) & ~31)
         pair_bytes = 2 * (K // 128) * 28
         w_bf16 = torch.empty((2 * min(chunk_rows, N), K), dtype=torch.bfloat16, device=x.device)
         chunks = []
@@ -704,7 +704,7 @@ class PTQ2Linear:
                 src = rot
 
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // K)
+        chunk_rows = max(64, (max_elems // K) & ~63)
         if chunk_rows >= N:
             w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
             op_ptq2_dequant_bf16(self.qs, self.scales, w_bf16)
@@ -781,7 +781,7 @@ class PTQ2SwiGLU:
             else:
                 src = x
         max_elems = self.workspace.max_dequant_elems
-        chunk_rows = max(1, max_elems // K)
+        chunk_rows = max(64, (max_elems // K) & ~63)
         bpr = K // 128
         w_bf16 = torch.empty((min(chunk_rows, N), K), dtype=torch.bfloat16, device=x.device)
         chunks = []
