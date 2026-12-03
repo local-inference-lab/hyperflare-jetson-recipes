@@ -90,6 +90,7 @@ def prepare(signatures, buffers, pool, *, vocabulary: int, image_slots: int = 0)
         vocabulary=vocabulary,
         page_tokens=PAGE_TOKENS,
         page_tables=[dict(buffer="page_tables", page_offset=0)],
+        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=c.default_field_encoding),
         regions=[
             dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0),
             *regions,
