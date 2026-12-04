@@ -3,6 +3,7 @@
 
 """Command-line entrypoint for Hyperflare Jetson recipes."""
 
+import importlib.util
 import os
 from pathlib import Path
 
@@ -15,13 +16,21 @@ from ignition.cli import main as ignition_main
 from .recipes import recipes
 
 
-def main(argv=None) -> int:
+def _source_roots() -> tuple[tuple[str, Path], ...]:
     package_root = Path(__file__).resolve().parent
+    roots: list[tuple[str, Path]] = [("hyperflare_jetson_recipes", package_root)]
+    breeze_spec = importlib.util.find_spec("breeze")
+    if breeze_spec is not None and breeze_spec.submodule_search_locations:
+        roots.append(("breeze", Path(next(iter(breeze_spec.submodule_search_locations))).resolve()))
+    return tuple(roots)
+
+
+def main(argv=None) -> int:
     return ignition_main(
         argv,
         recipes=recipes(),
         prog="ignition-jetson",
-        source_roots=(("hyperflare_jetson_recipes", package_root),),
+        source_roots=_source_roots(),
     )
 
 
