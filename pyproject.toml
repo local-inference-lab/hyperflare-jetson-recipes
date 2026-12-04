@@ -17,3 +17,12 @@ ignition-jetson = "hyperflare_jetson_recipes.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["hyperflare_jetson_recipes*"]
+
+[tool.setuptools.package-data]
+"hyperflare_jetson_recipes" = [
+    "csrc/*.cu",
+    "csrc/*.cuh",
+    "csrc/fa2_sm87/*.cu",
+    "csrc/fa2_sm87/*.cuh",
+    "csrc/fa2_sm87/NOTICE",
+]

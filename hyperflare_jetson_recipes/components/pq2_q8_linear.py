@@ -18,7 +18,7 @@ from .vit_q2q4 import op_vit_bias_add_inplace_bf16
 
 @lru_cache(maxsize=1)
 def _pq2_q8_ext():
-    src = Path(__file__).resolve().parents[2] / "csrc" / "pq2_q8_ops.cu"
+    src = Path(__file__).resolve().parents[1] / "csrc" / "pq2_q8_ops.cu"
     return load_cpp_extension(
         name="hyperflare_pq2_q8_cuda",
         sources=[str(src)],

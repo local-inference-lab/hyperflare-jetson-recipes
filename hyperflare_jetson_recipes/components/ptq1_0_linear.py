@@ -15,7 +15,7 @@ from ignition.preparation.persistent import persistent_empty
 
 @lru_cache(maxsize=1)
 def _ptq1_ext():
-    src = Path(__file__).resolve().parents[2] / "csrc" / "ptq1_0_ops.cu"
+    src = Path(__file__).resolve().parents[1] / "csrc" / "ptq1_0_ops.cu"
     return load_cpp_extension(
         name="hyperflare_ptq1_0_cuda",
         sources=[str(src)],

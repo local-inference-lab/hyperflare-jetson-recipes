@@ -33,7 +33,7 @@ _KV_MODE_BY_NAME = {
 
 @lru_cache(maxsize=1)
 def _fa2_sm87_ext():
-    csrc_dir = Path(__file__).resolve().parents[2] / "csrc" / "fa2_sm87"
+    csrc_dir = Path(__file__).resolve().parents[1] / "csrc" / "fa2_sm87"
     return load_cpp_extension(
         name="hyperflare_fa2_sm87_cuda",
         sources=[
