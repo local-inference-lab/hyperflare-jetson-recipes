@@ -10,11 +10,11 @@
 
 ## What is in this repository
 
-- `csrc/ptq1_0_ops.cu` — custom SM87 CUDA kernels for 1.625-bit `PTQ1_0` linear
+- `hyperflare_jetson_recipes/csrc/ptq1_0_ops.cu` — custom SM87 CUDA kernels for 1.625-bit `PTQ1_0` linear
   and SwiGLU GEMV/dequantization, aligned `Q4_0` MTP projections, fused
   RMSNorm/FWHT/Q8 quantization, fused QK-norm/RoPE/packed-FP8 KV writes, and
   Gated DeltaNet (GDN) recurrent updates.
-- `csrc/pq2_q8_ops.cu` — custom SM87 CUDA kernels for 2-bit ternary `PQ2_0`
+- `hyperflare_jetson_recipes/csrc/pq2_q8_ops.cu` — custom SM87 CUDA kernels for 2-bit ternary `PQ2_0`
   (group-128, FWHT-4096) and `Q8_0` (group-32) linear/SwiGLU GEMV (`M = 1..2`),
   coalesced Tensor Core (`M = 3..16`), and BF16 dequantization, plus fused
   FWHT/Q8 quantization, 3D M-RoPE packed-FP8 KV writes, grouped dynamic

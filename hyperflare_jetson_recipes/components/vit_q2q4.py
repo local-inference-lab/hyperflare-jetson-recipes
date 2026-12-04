@@ -19,7 +19,7 @@ from .ptq1_0_linear import PTQ1Workspace
 
 @lru_cache(maxsize=1)
 def _vit_q2q4_ext():
-    src = Path(__file__).resolve().parents[2] / "csrc" / "vit_q2q4_ops.cu"
+    src = Path(__file__).resolve().parents[1] / "csrc" / "vit_q2q4_ops.cu"
     return load_cpp_extension(
         name="hyperflare_vit_q2q4_cuda",
         sources=[str(src)],
