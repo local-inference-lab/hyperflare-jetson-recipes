@@ -1,0 +1,320 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Blocked single-GPU vocabulary projection and raw prompt-token logprob statistics."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from ignition.components.completion import MAX_TOP_LOGPROBS
+from ignition.components.logprobs import _sort_key, _sort_pair
+from ignition.preparation.disposable import storage_ranges
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.triton import launch_triton, prepare_triton
+
+from .breeze_ops import BreezeLinear
+
+BLOCK_ROWS = 64
+_TILE = 1024
+_CANDIDATES = 32
+_PARTIAL_WORDS = 64
+PROMPT_FIELDS = 3 + 2 * MAX_TOP_LOGPROBS
+
+
+@triton.jit
+def _statistics(Logits, Stats, V: tl.constexpr, LOCAL: tl.constexpr, Offset, TILES: tl.constexpr, TILE: tl.constexpr):
+    row, tile = tl.program_id(0), tl.program_id(1)
+    offset = tl.load(Offset)
+    ids = tile * TILE + tl.arange(0, TILE)
+    x = tl.load(Logits + row * LOCAL + ids, (ids < LOCAL) & (ids + offset < V), other=-float("inf")).to(tl.float32)
+    maximum = tl.max(x, 0)
+    mass = tl.sum(tl.exp(x - tl.where(maximum == -float("inf"), 0.0, maximum)), 0)
+    tl.store(Stats + (row * TILES + tile) * 2, maximum)
+    tl.store(Stats + (row * TILES + tile) * 2 + 1, mass)
+
+
+@triton.jit
+def _local_stats(
+    Logits, Targets, Stats, Partial, V: tl.constexpr, LOCAL: tl.constexpr, Offset, START,
+    TILES: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offset = tl.load(Offset)
+    tiles = tl.arange(0, BLOCK)
+    maxima = tl.load(Stats + (row * TILES + tiles) * 2, tiles < TILES, other=-float("inf"))
+    masses = tl.load(Stats + (row * TILES + tiles) * 2 + 1, tiles < TILES, other=0.0)
+    maximum = tl.max(maxima, 0)
+    mass = tl.sum(masses * tl.exp(maxima - tl.where(maximum == -float("inf"), 0.0, maximum)), 0)
+    target = tl.load(Targets + START + row)
+    local = target - offset
+    chosen = tl.load(
+        Logits + row * LOCAL + local,
+        (target >= 0) & (target < V) & (local >= 0) & (local < LOCAL),
+        other=-float("inf"),
+    ).to(tl.float32)
+    tl.store(Partial + row * 64, maximum.to(tl.int32, bitcast=True))
+    tl.store(Partial + row * 64 + 1, mass.to(tl.int32, bitcast=True))
+    tl.store(Partial + row * 64 + 2, chosen.to(tl.int32, bitcast=True))
+
+
+@triton.jit
+def _global_stats(Gathered, Norm):
+    row = tl.program_id(0)
+    base = Gathered + row * 64
+    maximum = tl.load(base).to(tl.float32, bitcast=True)
+    mass = tl.load(base + 1).to(tl.float32, bitcast=True)
+    chosen = tl.load(base + 2).to(tl.float32, bitcast=True)
+    lse = maximum + tl.log(mass)
+    tl.store(Norm + row * 2, lse)
+    tl.store(Norm + row * 2 + 1, chosen - lse)
+
+
+@triton.jit
+def _candidates(
+    Logits, Norm, Keys, Counts, V: tl.constexpr, LOCAL: tl.constexpr, Offset, TILES: tl.constexpr, TILE: tl.constexpr,
+):
+    row, tile = tl.program_id(0), tl.program_id(1)
+    offset = tl.load(Offset)
+    ids = tile * TILE + tl.arange(0, TILE)
+    valid = (ids < LOCAL) & (ids + offset < V)
+    x = tl.load(Logits + row * LOCAL + ids, valid, other=-float("inf")).to(tl.float32)
+    x -= tl.load(Norm + row * 2)
+    chosen = tl.load(Norm + row * 2 + 1)
+    tl.store(Counts + row * TILES + tile, tl.sum((valid & (x > chosen)).to(tl.int32), 0))
+    keys = tl.sort(tl.where(valid, _sort_key(x, ids + offset), 0), descending=True)
+    k = tl.arange(0, TILE)
+    tl.store(Keys + (row * TILES + tile) * 32 + k, keys, k < 32)
+
+
+@triton.jit
+def _local_candidates(
+    Keys, Counts, Partial, TILES: tl.constexpr, BLOCK: tl.constexpr, COUNT_BLOCK: tl.constexpr, TOP: tl.constexpr,
+):
+    row = tl.program_id(0)
+    k = tl.arange(0, BLOCK)
+    keys = tl.sort(tl.load(Keys + row * TILES * 32 + k, k < TILES * 32, other=0), descending=True)
+    ids, values = _sort_pair(keys)
+    out = Partial + row * 64
+    tl.store(out + 1 + 2 * k, tl.where(keys != 0, ids, -1), k < TOP)
+    tl.store(out + 2 + 2 * k, values.to(tl.int32, bitcast=True), k < TOP)
+    tiles = tl.arange(0, COUNT_BLOCK)
+    tl.store(out, tl.sum(tl.load(Counts + row * TILES + tiles, tiles < TILES, other=0), 0))
+
+
+@triton.jit
+def _finish(
+    Targets, Gathered, Norm, Output, Frame, V: tl.constexpr, START,
+    CAPACITY: tl.constexpr, TOP: tl.constexpr, BLOCK: tl.constexpr, FIELDS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    target = tl.load(Targets + START + row)
+    valid = (target >= 0) & (target < V)
+    k = tl.arange(0, BLOCK)
+    base = Gathered + row * 64
+    ids = tl.load(base + 1 + k * 2, k < TOP, other=-1)
+    values = tl.load(base + 2 + k * 2, k < TOP, other=0).to(tl.float32, bitcast=True)
+    keys = tl.sort(tl.where((k < TOP) & (ids >= 0), _sort_key(values, ids), 0), descending=True)
+    ids, values = _sort_pair(keys)
+    actual_rank = 1 + tl.load(base)
+    out = Output + (tl.load(Frame) * CAPACITY + START + row) * FIELDS
+    tl.store(out, tl.where(valid, target, -1))
+    tl.store(out + 1, tl.where(valid, tl.load(Norm + row * 2 + 1), float("nan")).to(tl.int32, bitcast=True))
+    tl.store(out + 2, tl.where(valid, actual_rank, 0))
+    tl.store(out + 3 + k * 2, tl.where(valid & (keys != 0), ids, -1), k < TOP)
+    tl.store(out + 4 + k * 2, tl.where(valid, values, float("nan")).to(tl.int32, bitcast=True), k < TOP)
+
+
+class PromptOutputs:
+    def __init__(self, capacity: int, device) -> None:
+        self.targets = torch.full((capacity,), -1, dtype=torch.int32, device=device)
+        self.values = torch.zeros((2, capacity, PROMPT_FIELDS), dtype=torch.int32, device=device)
+
+    def buffers(self) -> dict[str, torch.Tensor]:
+        return dict(prompt_target_tokens=self.targets, prompt_logprobs=self.values)
+
+
+class PreparedPromptReduction:
+    """Single-GPU prompt-logprob reduction over one bounded row block."""
+
+    def __init__(self, logits, targets, output, frame, *, start, vocabulary, offset) -> None:
+        rows, local = logits.shape
+        if isinstance(offset, int):
+            offset = persistent_copy(torch.tensor([offset], dtype=torch.int32, device=logits.device))
+        tiles = triton.cdiv(local, _TILE)
+
+        def zeros(shape, dtype):
+            return torch.zeros(shape, dtype=dtype, device=logits.device)
+
+        stats = zeros((rows, tiles, 2), torch.float32)
+        norm = zeros((rows, 2), torch.float32)
+        keys = zeros((rows, tiles, _CANDIDATES), torch.uint64)
+        counts = zeros((rows, tiles), torch.int32)
+        partial = zeros((rows, _PARTIAL_WORDS), torch.int32)
+        self.geometry = (rows, local, tiles, vocabulary, start)
+        self.outputs = (targets, output, frame, offset)
+        self.operations = tuple(
+            prepare_triton(kernel, args, grid, num_warps=warps)
+            for kernel, args, grid, warps in (
+                (_statistics, (logits, stats, vocabulary, local, offset, tiles, _TILE), (rows, tiles, 1), 4),
+                (_local_stats, (logits, targets, stats, partial, vocabulary, local, offset, start,
+                                tiles, triton.next_power_of_2(tiles)), (rows, 1, 1), 4),
+                (_global_stats, (partial, norm), (rows, 1, 1), 4),
+                (_candidates, (logits, norm, keys, counts, vocabulary, local, offset, tiles, _TILE), (rows, tiles, 1), 4),
+                (_local_candidates, (keys, counts, partial, tiles, triton.next_power_of_2(tiles * _CANDIDATES),
+                                     triton.next_power_of_2(tiles), MAX_TOP_LOGPROBS), (rows, 1, 1), 8),
+                (_finish, (targets, partial, norm, output, frame, vocabulary, start, output.shape[1],
+                           MAX_TOP_LOGPROBS, triton.next_power_of_2(MAX_TOP_LOGPROBS), PROMPT_FIELDS), (rows, 1, 1), 4),
+            )
+        )
+
+    def functional(self, *, session=None):
+        del session
+        return _FunctionalPromptReduction(self)
+
+
+class _FunctionalPromptReduction:
+    def __init__(self, prepared: PreparedPromptReduction) -> None:
+        self.geometry = prepared.geometry
+        self.outputs = prepared.outputs
+        self.operations = tuple((op.kernel, op.compiled, op.grid, op.options) for op in prepared.operations)
+
+    def __call__(self, logits: torch.Tensor) -> None:
+        rows, local, tiles, vocabulary, start = self.geometry
+        targets, output, frame, offset = self.outputs
+
+        def zeros(shape, dtype):
+            return torch.zeros(shape, dtype=dtype, device=logits.device)
+
+        stats, norm = zeros((rows, tiles, 2), torch.float32), zeros((rows, 2), torch.float32)
+        keys, counts = zeros((rows, tiles, _CANDIDATES), torch.uint64), zeros((rows, tiles), torch.int32)
+        partial = zeros((rows, _PARTIAL_WORDS), torch.int32)
+
+        def run(index, args):
+            kernel, compiled, grid, options = self.operations[index]
+            launch_triton(kernel, compiled, args, grid, **options)
+
+        run(0, (logits, stats, vocabulary, local, offset, tiles, _TILE))
+        run(1, (logits, targets, stats, partial, vocabulary, local, offset, start, tiles, triton.next_power_of_2(tiles)))
+        run(2, (partial, norm))
+        run(3, (logits, norm, keys, counts, vocabulary, local, offset, tiles, _TILE))
+        run(4, (keys, counts, partial, tiles, triton.next_power_of_2(tiles * _CANDIDATES),
+                triton.next_power_of_2(tiles), MAX_TOP_LOGPROBS))
+        run(5, (targets, partial, norm, output, frame, vocabulary, start, output.shape[1],
+                MAX_TOP_LOGPROBS, triton.next_power_of_2(MAX_TOP_LOGPROBS), PROMPT_FIELDS))
+
+
+class PreparedPromptScoring:
+    def __init__(self, source, weight, outputs, frame, *, vocabulary, session, name, logits_dtype=torch.bfloat16):
+        local = weight.shape[0] if isinstance(weight, torch.Tensor) else weight.out_features
+        self.source = source
+        rows = min(BLOCK_ROWS, source.shape[0])
+        logits = torch.zeros((rows, local), dtype=logits_dtype, device=source.device)
+        self.offset = persistent_copy(torch.tensor([0], dtype=torch.int32, device=source.device))
+        self.parts = []
+        for start in range(0, source.shape[0], rows):
+            count = min(rows, source.shape[0] - start)
+            view = source[start:start + count]
+            projection = BreezeLinear(view, weight, logits[:count], session=session, name=f"{name}.head{start}")
+            reduction = PreparedPromptReduction(
+                logits[:count], outputs.targets, outputs.values, frame,
+                start=start, vocabulary=vocabulary, offset=self.offset,
+            )
+            self.parts.append((view, projection, reduction))
+
+    def functional(self, *, session=None):
+        parts = tuple(
+            (start, view.shape[0], projection.functional(session=session), reduction.functional(session=session))
+            for start, (view, projection, reduction) in zip(
+                range(0, self.source.shape[0], BLOCK_ROWS), self.parts, strict=True,
+            )
+        )
+        self.source, self.parts = None, ()
+        return _FunctionalPromptScoring(parts)
+
+
+class _FunctionalPromptScoring:
+    def __init__(self, parts) -> None:
+        self.parts = parts
+
+    def __call__(self, source: torch.Tensor) -> None:
+        for start, count, projection, reduction in self.parts:
+            reduction(projection(source[start:start + count]))
+
+
+class PromptScoring:
+    def __init__(self, capacity: int, device, *, frame) -> None:
+        self.outputs = PromptOutputs(capacity, device)
+        self.frame = frame
+
+    def close(self) -> None:
+        pass
+
+    @classmethod
+    def allocate(cls, config, device, buffers, *, frame):
+        if not config.prompt_logprobs:
+            return None
+        scoring = cls(config.prefill_chunk_size, device, frame=frame)
+        buffers.update(scoring.outputs.buffers())
+        return scoring
+
+    def memory_report(self) -> dict[str, int]:
+        return dict(prompt_output_bytes=sum(t.nbytes for t in self.outputs.buffers().values()))
+
+    def zero_ranges(self):
+        return storage_ranges(self.outputs.buffers())
+
+    def prepare(self, source, weight, *, vocabulary, session, name, logits_dtype=torch.bfloat16):
+        operation = PreparedPromptScoring(
+            source, weight, self.outputs, self.frame,
+            vocabulary=vocabulary, session=session, name=name, logits_dtype=logits_dtype,
+        )
+        return operation.functional(session=session)
+
+
+def scored_prefill_capacities(chunk: int) -> tuple[int, ...]:
+    values = []
+    capacity = 128
+    while capacity < chunk:
+        values.append(capacity)
+        capacity *= 4
+    return (*values, chunk)
+
+
+def prefill_modes(prefills, decodes, scoring):
+    result = [("prefill", "prefill", tuple(reversed(prefills)))]
+    if scoring:
+        result.append(("scored_prefill", "prefill", tuple(reversed(scored_prefill_capacities(max(prefills))))))
+    result.append(("decode", "decode", decodes))
+    return result
+
+
+def prefill_graph_count(prefills, scoring) -> int:
+    return sum(len(sizes) for _, _, sizes in prefill_modes(prefills, (), scoring))
+
+
+@triton.jit
+def _begin_scoring(Slots, Epochs, Live, Generations, Budget, Status):
+    slot = tl.program_id(0)
+    if (tl.load(Live) == 1) & (tl.load(Slots) == slot):
+        if (tl.load(Epochs) == tl.load(Generations + slot)) & (tl.load(Budget + slot) == 0) & (tl.load(Status + slot) == 2):
+            tl.store(Status + slot, 1)
+
+
+class PreparedScoredPrefill:
+    def __init__(self, forward, requests, inputs) -> None:
+        self.forward = forward
+        self.compilation_variant = getattr(forward, "compilation_variant", "shared")
+        self.begin = prepare_triton(
+            _begin_scoring,
+            (inputs.row_slot_ids, inputs.row_generations, inputs.live_rows,
+             requests.generation, requests.max_new_tokens, requests.status),
+            (requests.capacity, 1, 1),
+            num_warps=4,
+        )
+
+    def __call__(self) -> None:
+        self.begin()
+        self.forward()

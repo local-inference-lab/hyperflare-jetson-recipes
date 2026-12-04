@@ -2,7 +2,8 @@
 
 > [!WARNING]
 > **Highly experimental.** This repository contains unofficial, experimental
-> model recipes and custom SM87 (NVIDIA Jetson Orin / GA10B) CUDA kernels for
+> model recipes and Jetson CUDA kernels for SM87 (NVIDIA Jetson Orin / GA10B)
+> and SM110 (NVIDIA Jetson Thor / Breeze) targeting
 > [Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
 > (Flare / Helios). Expect breaking changes, rough edges, limited testing, and
 > no stability or support guarantees. Official SM103/SM120/SM121 recipes live in
@@ -19,11 +20,14 @@
   coalesced Tensor Core (`M = 3..16`), and BF16 dequantization, plus fused
   FWHT/Q8 quantization, 3D M-RoPE packed-FP8 KV writes, grouped dynamic
   convolutions, and low-rank candidate scoring.
-- `hyperflare_jetson_recipes/components/` — SM87/Jetson preparation components
-  (FlashInfer FA2 paged and ragged attention wrappers, GDN SM87 recurrent
-  helpers, `PTQ1_0`/`Q4_0` and `PQ2_0`/`Q8_0` linear wrappers, DFlash2 grouped
-  convolution and candidate selector helpers, and speculative draft/verification
-  helpers).
+- `hyperflare_jetson_recipes/preparation/breeze.py` — standalone Breeze
+  preparation session, AOT cache scoping, and shared 256B-aligned workspace and
+  counter buffers for SM110/Jetson Thor.
+- `hyperflare_jetson_recipes/components/` — SM87 and SM110/Breeze preparation
+  components (FlashInfer FA2 paged and ragged attention wrappers, GDN SM87
+  recurrent helpers, `PTQ1_0`/`Q4_0` and `PQ2_0`/`Q8_0` linear wrappers,
+  DFlash2 grouped convolution and candidate selector helpers, Breeze linear /
+  MoE / GDN / PLE wrappers, and speculative draft/verification helpers).
 - `hyperflare_jetson_recipes/recipes/ternary_bonsai/` — experimental recipe for
   `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` (hybrid GDN + GQA architecture with
   single-layer `Q4_0` MTP speculation and two-plane packed FP8 E4M3 KV cache).
@@ -34,6 +38,11 @@
   speculative drafter, default `max_concurrency=1`, `image_concurrency=1`,
   `prefill_chunk=512`, `--mtp-only`, and sparse verification widths
   `(1, 2, 4, 6, 8, 12, 16)`).
+- `hyperflare_jetson_recipes/recipes/qwen38/` — experimental multimodal SM110
+  recipe for `nvidia/Qwen3.8-Flash-Next-FP4-Local` (hybrid GDN + QSA FP8
+  rolling-ring architecture with NVFP4-CSF routed experts, staged PLE, ViT
+  vision encoder, and single-layer MTP speculation backed by
+  [Breeze](https://github.com/NVIDIA-AI-IOT/breeze)).
 - `hyperflare_jetson_recipes/cli.py` — `ignition-jetson` CLI wrapper over
   `ignition.cli.main`.
 - `hyperflare_jetson_recipes/gguf_reader.py` — lightweight GGUF checkpoint
@@ -45,13 +54,17 @@
 
 - **Target hardware**: NVIDIA Jetson Orin (`SM87` / `ga10b`) — exercised on
   Jetson AGX Orin 64 GB (preparation and serving) and Jetson Orin Nano Super
-  8 GB (serving exported cores). Other architectures are untested.
+  8 GB (serving exported cores) — and NVIDIA Jetson Thor (`SM110` / `gb10b`,
+  preparation and serving). Other architectures are untested.
 - **Dependencies**:
-  - `flare` / `ignition` / `flare-heliopause` built for `aarch64` / `SM87`.
-    On JetPack 6 (Python 3.10 / CUDA 12.6 / PyTorch 2.11 / Triton 3.6),
-    preparation currently also depends on the experimental
+  - `flare` / `ignition` / `flare-heliopause` built for `aarch64` (`SM87` or
+    `SM110`). On JetPack 6 (Python 3.10 / CUDA 12.6 / PyTorch 2.11 / Triton
+    3.6), SM87 preparation currently also depends on the experimental
     `jetson/jetpack6-toolchain` compatibility shims.
-  - FlashInfer and PyTorch compiled for SM87.
+  - FlashInfer and PyTorch compiled for the target Jetson architecture.
+  - [Breeze](https://github.com/NVIDIA-AI-IOT/breeze) (tested at commit
+    `51ab00e`, optional on Orin) for `SM110` preparation, alongside a Core
+    (`ignition`) build with SM110 platform support.
 
 ## Usage
 
