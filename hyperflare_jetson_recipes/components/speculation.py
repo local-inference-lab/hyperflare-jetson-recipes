@@ -648,7 +648,17 @@ class PreparedStochasticVerification:
             )
 
     def prepare_broadcast(self, **kwargs):
-        from ignition.components.collectives import PreparedBroadcast
+        try:
+            from hyperflare_recipes.components.collectives import PreparedBroadcast
+        except ModuleNotFoundError as error:
+            if error.name == "hyperflare_recipes" or (
+                error.name and error.name.startswith("hyperflare_recipes.")
+            ):
+                raise RuntimeError(
+                    "Tensor-parallel verification broadcast requires hyperflare-recipes "
+                    "(hyperflare_recipes.components.collectives.PreparedBroadcast)"
+                ) from error
+            raise
 
         self.broadcast = PreparedBroadcast(tuple(vars(self.output).values()), **kwargs)
 
