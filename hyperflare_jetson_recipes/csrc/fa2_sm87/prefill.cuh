@@ -1523,14 +1523,18 @@ cudaError_t launch_paged_fa2(Params params, typename Params::DTypeO* tmp_v, floa
                               static_cast<int>(kKVSmemPerMmaKV);
   if (max_mma_kv_smem < 1) return cudaErrorInvalidConfiguration;
   const uint32_t max_mma_kv = std::min(static_cast<uint32_t>(max_mma_kv_smem), max_mma_kv_reg);
+  constexpr uint32_t kMaxMmaKV = (HEAD_DIM == 256u) ? ((CTA_TILE_Q == 16u) ? 1u : 2u) : 8u;
 
-  constexpr bool kValid8 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 8u,
+  constexpr bool kValid8 = (kMaxMmaKV >= 8u) &&
+                           !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 8u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid4 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 4u,
+  constexpr bool kValid4 = (kMaxMmaKV >= 4u) &&
+                           !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 4u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid2 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 2u,
+  constexpr bool kValid2 = (kMaxMmaKV >= 2u) &&
+                           !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 2u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
   constexpr bool kValid1 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 1u,
@@ -1646,14 +1650,18 @@ cudaError_t launch_ragged_fa2(Params params, typename Params::DTypeO* tmp_v, flo
                               static_cast<int>(kKVSmemPerMmaKV);
   if (max_mma_kv_smem < 1) return cudaErrorInvalidConfiguration;
   const uint32_t max_mma_kv = std::min(static_cast<uint32_t>(max_mma_kv_smem), max_mma_kv_reg);
+  constexpr uint32_t kMaxMmaKV = (HEAD_DIM == 256u) ? ((CTA_TILE_Q == 16u) ? 1u : 2u) : 8u;
 
-  constexpr bool kValid8 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 8u, NUM_MMA_D,
+  constexpr bool kValid8 = (kMaxMmaKV >= 8u) &&
+                           !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 8u, NUM_MMA_D,
                                          NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeKV, DTypeKV,
                                          DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid4 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 4u, NUM_MMA_D,
+  constexpr bool kValid4 = (kMaxMmaKV >= 4u) &&
+                           !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 4u, NUM_MMA_D,
                                          NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeKV, DTypeKV,
                                          DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid2 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 2u, NUM_MMA_D,
+  constexpr bool kValid2 = (kMaxMmaKV >= 2u) &&
+                           !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 2u, NUM_MMA_D,
                                          NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeKV, DTypeKV,
                                          DTypeO, IdType>::IsInvalid();
   constexpr bool kValid1 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 1u, NUM_MMA_D,
