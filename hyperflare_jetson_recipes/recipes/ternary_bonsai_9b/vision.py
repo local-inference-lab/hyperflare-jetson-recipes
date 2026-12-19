@@ -258,7 +258,7 @@ def load_vision_weights_q2q4_gptq(
                 N = hidden.shape[0]
                 x = F.layer_norm(hidden.float(), (hid,), ln1_w, ln1_b, eps).to(torch.bfloat16)
                 xf = x.float()
-                H_qkv.add_(xf.t() @ xf)
+                H_qkv.addmm_(xf.t(), xf)
                 del xf
                 qkv_lin = torch.mm(x, qkv_bf16.t())
                 op_vit_bias_add_inplace_bf16(qkv_lin, qkv_b)
@@ -272,7 +272,7 @@ def load_vision_weights_q2q4_gptq(
                     is_causal=False,
                 ).squeeze(0).transpose(0, 1).reshape(N, hid)
                 af = attn.float()
-                H_out.add_(af.t() @ af)
+                H_out.addmm_(af.t(), af)
                 del af
                 out_lin = torch.mm(attn, out_bf16.t())
                 op_vit_bias_add_inplace_bf16(out_lin, out_b)
@@ -280,13 +280,13 @@ def load_vision_weights_q2q4_gptq(
 
                 x2 = F.layer_norm(hidden.float(), (hid,), ln2_w, ln2_b, eps).to(torch.bfloat16)
                 x2f = x2.float()
-                H_up.add_(x2f.t() @ x2f)
+                H_up.addmm_(x2f.t(), x2f)
                 del x2f
                 up_lin = torch.mm(x2, up_bf16.t())
                 op_vit_bias_add_inplace_bf16(up_lin, up_b)
                 mlp = F.gelu(up_lin, approximate="tanh")
                 mf = mlp.float()
-                H_dn.add_(mf.t() @ mf)
+                H_dn.addmm_(mf.t(), mf)
                 del mf
                 dn_lin = torch.mm(mlp, dn_bf16.t())
                 op_vit_bias_add_inplace_bf16(dn_lin, dn_b)
@@ -330,13 +330,13 @@ def load_vision_weights_q2q4_gptq(
             merged = F.layer_norm(hidden.float(), (hid,), post_ln_weight, post_ln_bias, eps).to(torch.bfloat16)
             merged = merged.view(N // 4, m_dim)
             mf0 = merged.float()
-            H_mm0.add_(mf0.t() @ mf0)
+            H_mm0.addmm_(mf0.t(), mf0)
             del mf0
             m0_lin = torch.mm(merged, mm0_bf16.t())
             op_vit_bias_add_inplace_bf16(m0_lin, mm0_b)
             m1 = F.gelu(m0_lin)
             mf2 = m1.float()
-            H_mm2.add_(mf2.t() @ mf2)
+            H_mm2.addmm_(mf2.t(), mf2)
             del mf2, m1, m0_lin
         del states, cos, sin
 

@@ -253,7 +253,7 @@ def load_vision_weights_q2q4_gptq(
                 N = hidden.shape[0]
                 x = F.layer_norm(hidden.float(), (hid,), ln1_w, ln1_b, eps).to(torch.bfloat16)
                 xf = x.float()
-                H_qkv.add_(xf.t() @ xf)
+                H_qkv.addmm_(xf.t(), xf)
                 del xf
                 qkv = F.linear(x, qkv_bf16, qkv_b).view(N, 3, H_h, D)
                 q, k = _apply_vision_rope(qkv[:, 0], qkv[:, 1], cos, sin)
@@ -265,17 +265,17 @@ def load_vision_weights_q2q4_gptq(
                     is_causal=False,
                 ).squeeze(0).transpose(0, 1).reshape(N, hid)
                 af = attn.float()
-                H_out.add_(af.t() @ af)
+                H_out.addmm_(af.t(), af)
                 del af
                 hidden = hidden + F.linear(attn, out_bf16, out_b)
 
                 x2 = F.layer_norm(hidden.float(), (hid,), ln2_w, ln2_b, eps).to(torch.bfloat16)
                 x2f = x2.float()
-                H_up.add_(x2f.t() @ x2f)
+                H_up.addmm_(x2f.t(), x2f)
                 del x2f
                 mlp = F.gelu(F.linear(x2, up_bf16, up_b), approximate="tanh")
                 mf = mlp.float()
-                H_dn.add_(mf.t() @ mf)
+                H_dn.addmm_(mf.t(), mf)
                 del mf
                 next_states.append((hidden + F.linear(mlp, dn_bf16, dn_b)).contiguous())
             states = next_states
@@ -318,11 +318,11 @@ def load_vision_weights_q2q4_gptq(
             merged = F.layer_norm(hidden.float(), (hid,), post_ln_weight, post_ln_bias, eps).to(torch.bfloat16)
             merged = merged.view(N // 4, m_dim)
             mf0 = merged.float()
-            H_mm0.add_(mf0.t() @ mf0)
+            H_mm0.addmm_(mf0.t(), mf0)
             del mf0
             m1 = F.gelu(F.linear(merged, mm0_bf16, mm0_b))
             mf2 = m1.float()
-            H_mm2.add_(mf2.t() @ mf2)
+            H_mm2.addmm_(mf2.t(), mf2)
             del mf2, m1
         del states, cos, sin
 
