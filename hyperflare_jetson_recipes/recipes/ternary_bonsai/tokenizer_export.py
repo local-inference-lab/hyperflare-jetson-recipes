@@ -12,6 +12,57 @@ from pathlib import Path
 from hyperflare_jetson_recipes.gguf_reader import GGUFReader
 
 
+def _is_post_bpe_structural_tag(idx: int, token: str, first_control_idx: int) -> bool:
+    """Identify post-BPE angle-bracket structural tags (such as <think> or <tool_call>) even when tagged NORMAL in GGUF."""
+    return (
+        idx >= first_control_idx
+        and len(token) > 2
+        and token.startswith("<")
+        and token.endswith(">")
+        and not token.startswith("<|unused_")
+    )
+
+
+def ensure_post_bpe_structural_added_tokens(raw_tokenizer_json: bytes) -> bytes:
+    """Ensure post-BPE angle-bracket structural tags in model.vocab are registered in added_tokens."""
+    obj = json.loads(raw_tokenizer_json.decode("utf-8"))
+    added_tokens = obj.get("added_tokens")
+    vocab = obj.get("model", {}).get("vocab")
+    if not isinstance(added_tokens, list) or not isinstance(vocab, dict):
+        return raw_tokenizer_json
+
+    control_ids = [
+        int(e["id"])
+        for e in added_tokens
+        if isinstance(e, dict) and "id" in e and e.get("special")
+    ]
+    if not control_ids:
+        return raw_tokenizer_json
+    first_control_idx = min(control_ids)
+    existing_ids = {int(e["id"]) for e in added_tokens if isinstance(e, dict) and "id" in e}
+
+    missing: list[dict] = []
+    for tok, idx in vocab.items():
+        tok_id = int(idx)
+        if tok_id not in existing_ids and _is_post_bpe_structural_tag(tok_id, str(tok), first_control_idx):
+            missing.append({
+                "id": tok_id,
+                "content": str(tok),
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": False,
+            })
+    if not missing:
+        return raw_tokenizer_json
+
+    merged = list(added_tokens) + missing
+    merged.sort(key=lambda entry: int(entry["id"]))
+    obj["added_tokens"] = merged
+    return json.dumps(obj).encode("utf-8")
+
+
 def materialize_gguf_frontend_assets(gguf_path: Path, out_dir: Path) -> tuple[Path, dict]:
     """Write tokenizer.json, tokenizer_config.json, and chat_template.jinja from GGUF."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -93,7 +144,8 @@ def materialize_gguf_frontend_assets(gguf_path: Path, out_dir: Path) -> tuple[Pa
             "merges": merges,
         },
     }
-    tok_json.write_text(json.dumps(tokenizer_obj), encoding="utf-8")
+    tok_bytes = ensure_post_bpe_structural_added_tokens(json.dumps(tokenizer_obj).encode("utf-8"))
+    tok_json.write_bytes(tok_bytes)
 
     eos_str = tokens[eos_id] if 0 <= eos_id < len(tokens) else "<|im_end|>"
     bos_str = tokens[bos_id] if 0 <= bos_id < len(tokens) else "<|endoftext|>"
@@ -118,7 +170,7 @@ def materialize_gguf_frontend_assets(gguf_path: Path, out_dir: Path) -> tuple[Pa
     assets = {
         "tokenizer": {
             "path": str(tok_json),
-            "sha256": hashlib.sha256(tok_json.read_bytes()).hexdigest(),
+            "sha256": hashlib.sha256(tok_bytes).hexdigest(),
         },
         "chat_template": {
             "path": str(tpl_path),
@@ -155,15 +207,17 @@ def materialize_bonsai_frontend_assets(
 ) -> tuple[Path, dict]:
     """Write tokenizer.json, tokenizer_config.json, marked chat_template.jinja, and Qwen3.5 vision configs."""
     out_dir, assets = materialize_gguf_frontend_assets(config.gguf_path, out_dir)
-    if vision:
-        tpl_path = out_dir / "chat_template.jinja"
-        annotated = _annotate_qwen35_chat_template(tpl_path.read_text(encoding="utf-8"))
+    tpl_path = out_dir / "chat_template.jinja"
+    raw_tpl = tpl_path.read_text(encoding="utf-8")
+    if vision or all(a in raw_tpl for a in _QWEN35_MARK_ANCHORS):
+        annotated = _annotate_qwen35_chat_template(raw_tpl)
         tpl_bytes = annotated.encode("utf-8")
         tpl_path.write_bytes(tpl_bytes)
         assets["chat_template"] = {
             "path": str(tpl_path),
             "sha256": hashlib.sha256(tpl_bytes).hexdigest(),
         }
+    if vision:
         if config.vision is None:
             raise ValueError("vision frontend assets require loaded vision config")
         v = config.vision
